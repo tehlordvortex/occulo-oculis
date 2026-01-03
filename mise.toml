@@ -1,0 +1,53 @@
+[tools]
+"cargo:https://github.com/al13n321/nnd" = "HEAD"
+jj = "0.36.0"
+watchexec = "2.3.2"
+wrk = "4.2.0"
+zig = "master"
+
+[env]
+_.path = ["vendor/zig/bin"]
+_.file = [".env", ".env.local"]
+BUILDX_PLATFORMS="linux/amd64,linux/arm64"
+REPO="oci.sphns.run/lab/occulo-oculis"
+TAG="zig-Debug"
+PORT="4069"
+TESSDATA_PREFIX = "{{ config_root }}/vendor/tessdata"
+
+[tasks.'docker:export:zig']
+dir = "{{ config_root }}"
+outputs = ["vendor/zig/**/*"]
+run = "docker buildx build --target=zig --output=./vendor/zig ."
+
+[tasks.'docker:export:tessdata']
+dir = "{{ config_root }}"
+outputs = ["vendor/tessdata/**/*"]
+run = "docker buildx build --target=tessdata --output=./vendor/tessdata ."
+
+[tasks.'docker:build:frame_exporter']
+dir = "{{ config_root }}"
+sources = ["Dockerfile", "src/**/*.zig", "build.zig", "build.zig.zon"]
+run = "docker buildx build --platform=$BUILDX_PLATFORMS --progress=plain --build-arg=EXE=frame_exporter --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_exporter --tag=$REPO/frame_exporter:$TAG ."
+
+[tasks.'docker:build:frame_reader']
+dir = "{{ config_root }}"
+sources = ["Dockerfile", "src/**/*.zig", "build.zig", "build.zig.zon"]
+run = "docker buildx build --platform=$BUILDX_PLATFORMS --progress=plain --build-arg=EXE=frame_reader --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_reader --tag=$REPO/frame_reader:$TAG ."
+
+[tasks.'docker:push:frame_exporter']
+dir = "{{ config_root }}"
+run = "docker push $REPO/frame_exporter:$TAG"
+
+[tasks.'docker:push:frame_reader']
+dir = "{{ config_root }}"
+run = "docker push $REPO/frame_reader:$TAG"
+
+[tasks.'docker:run:frame_exporter']
+dir = "{{ config_root }}"
+depends = "docker:build:frame_exporter"
+run = "docker run --rm -it -e CAMERA -e LOG_REQUESTS -e WIDTH -e HEIGHT --device $CAMERA -p $PORT:3000 --ulimit core=-1  -v ./tmp/frame_exporter:/app/data $REPO/frame_exporter:$TAG"
+
+[tasks.'docker:run:frame_reader']
+dir = "{{ config_root }}"
+depends = "docker:build:frame_reader"
+run = "docker run --rm -it -e EXPORTER_URL --ulimit core=-1  -v ./tmp/frame_reader:/app/data $REPO/frame_reader:$TAG"

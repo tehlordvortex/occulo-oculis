@@ -1,0 +1,4 @@
+#!/bin/sh -u
+# Not meant to be invoked directly, symlinked.
+prog=$(basename $0)
+$ZIG $prog "$@"

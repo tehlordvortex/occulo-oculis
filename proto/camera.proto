@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package camera;
+
+service Camera {
+  rpc LastFrame (NotifyRequest) returns (NotifyResponse);
+  rpc Stream (NotifyRequest) returns (stream NotifyResponse);
+}
+
+message NotifyRequest {
+}
+
+message NotifyResponse {
+  bytes frame = 1;
+  string camera = 2;
+}

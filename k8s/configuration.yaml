@@ -1,0 +1,64 @@
+apiVersion: akri.sh/v0
+kind: Configuration
+metadata:
+  name: occulo-oculis
+  namespace: akri-system
+spec:
+  capacity: 1
+  discoveryHandler:
+    name: udev
+    discoveryDetails: |+
+      groupRecursive: false
+      udevRules:
+      - KERNEL=="video[0-9]*", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0810", ATTR{index}=="0"
+  brokerProperties:
+    WIDTH: "1280"
+    HEIGHT: "720"
+    FPS: "30"
+    LOG_REQUESTS: "true"
+  brokerSpec:
+    brokerPodSpec:
+      imagePullSecrets:
+        - name: harbor-pull-cred
+
+      tolerations:
+        - key: prime.sophons.cloud
+          operator: Exists
+
+      containers:
+        - name: frame-exporter
+          image: poci.sphns.run/lab/occulo-oculis/frame_exporter:zig
+          imagePullPolicy: Always
+
+          resources:
+            requests:
+              "{{PLACEHOLDER}}": "1"
+              memory: 16Mi
+              cpu: 15m
+            limits:
+              "{{PLACEHOLDER}}": "1"
+              memory: 32Mi
+
+  instanceServiceSpec:
+    type: ClusterIP
+    ports:
+      - name: http
+        port: 80
+        protocol: TCP
+        targetPort: 3000
+      - name: grpc
+        port: 50051
+        protocol: TCP
+        targetPort: 8083
+
+  configurationServiceSpec:
+    type: ClusterIP
+    ports:
+      - name: http
+        port: 80
+        protocol: TCP
+        targetPort: 3000
+      - name: grpc
+        port: 50051
+        protocol: TCP
+        targetPort: 8083
