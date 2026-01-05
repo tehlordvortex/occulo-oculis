@@ -48,11 +48,14 @@ pub fn main() !void {
     Term.Size.init(io);
     defer Term.Size.deinit();
 
-    std.log.debug("booting juicyMain io={*} debug_io={*}", .{ io.userdata, std_options_debug_io.userdata });
-    return juicyMain(allocator, io);
+    var future = try io.concurrent(juicyMain, .{ allocator, io });
+    HaltFlag.event.waitUncancelable(io);
+    try future.cancel(io);
 }
 
 fn juicyMain(allocator: Allocator, io: Io) !void {
+    defer HaltFlag.event.set(io);
+
     const tessdata_prefix = std.process.getEnvVarOwned(allocator, "TESSDATA_PREFIX") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return error.MissingTessdataPrefix,
         else => return err,
@@ -77,7 +80,7 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
     defer client.deinit();
     try client.initDefaultProxies(proxy_arena.allocator());
 
-    var client_fut = try io.concurrent(
+    var future = io.async(
         runClient,
         .{
             allocator,
@@ -87,15 +90,8 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
             exporter_url,
         },
     );
-
-    HaltFlag.event.waitUncancelable(io);
-
-    try client_fut.cancel(io);
+    try future.await(io);
 }
-
-const State = union(enum) {
-    encountered_delimiter,
-};
 
 fn runClient(
     allocator: Allocator,
@@ -139,7 +135,15 @@ fn runClient(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    while (!HaltFlag.event.isSet()) {
+    defer {
+        const prev_cancel_prot = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel_prot);
+
+        Term.deleteKittyImages(&stdout.interface) catch unreachable;
+        stdout.interface.flush() catch unreachable;
+    }
+
+    while (true) {
         defer _ = arena.reset(.retain_capacity);
 
         var buffer: std.ArrayList(u8) = .empty;
@@ -153,12 +157,6 @@ fn runClient(
             head_size += size;
         }
         const header_buffer = buffer.items;
-
-        // if (head_parser.state != .finished) return {
-        //     std.log.debug("headers too large? state={t} len={} buf={s}", .{ head_parser.state, head_size, reader.buffered()[0..head_size] });
-        //     return error.HeadersTooLarge;
-        // };
-        // const header_buffer = reader.buffered()[0..head_size];
 
         var split = std.mem.splitSequence(u8, header_buffer, "\r\n");
         const content_length = content_length: {
@@ -205,7 +203,7 @@ fn runClient(
 
         const kitty_image: Term.KittyImage = .{ .id = Term.KittyImage.nextId(), .buffer = image.buffer, .width = image.width, .height = image.height };
         try Term.clear(&stdout.interface);
-        try Term.printKittyImage(&stdout.interface, kitty_image);
+        try Term.printKittyImage(&stdout.interface, kitty_image, .{});
         try stdout.interface.flush();
     }
 }

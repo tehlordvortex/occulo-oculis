@@ -46,10 +46,6 @@ pub const FourCC = packed struct(u32) {
         };
     }
 
-    pub fn fromInt(int: u32) FourCC {
-        return std.mem.bytesAsValue(FourCC, std.mem.asBytes(&int));
-    }
-
     pub fn endian(self: FourCC, endianness: std.builtin.Endian) u32 {
         const cc: u32 = @bitCast(self);
         switch (endianness) {

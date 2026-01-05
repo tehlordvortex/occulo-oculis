@@ -95,13 +95,14 @@ pub fn clear(w: *Io.Writer) !void {
 }
 
 pub const KittyImage = struct {
-    id: usize,
+    id: u24,
     buffer: []const u8,
     width: usize,
     height: usize,
     color_space: ColorSpace = .RGB,
 
-    const ColorSpace = enum {
+    pub const Id = u24;
+    pub const ColorSpace = enum {
         RGB,
 
         pub fn byte_size(cs: ColorSpace) u3 {
@@ -128,27 +129,123 @@ pub const KittyImage = struct {
     //     cols: ?u16 = null,
     // };
 
-    pub fn nextId() usize {
+    pub fn nextId() Id {
         var prng = std.Random.DefaultPrng.init(seed: {
             var seed: u64 = undefined;
             std.posix.getrandom(std.mem.asBytes(&seed)) catch |err| util.panicErr(err);
             break :seed seed;
         });
         var rand = prng.random();
-        return 1 + rand.int(usize);
+        return 1 + rand.int(Id);
     }
 
     pub fn format(self: KittyImage, w: *Io.Writer) Io.Writer.Error!void {
-        printKittyImage(w, self) catch return error.WriteFailed;
+        printKittyImage(w, self, .{}) catch return error.WriteFailed;
     }
 };
 
+pub const PrintOptions = struct {
+    pub const TransmitMode = enum {
+        detect,
+        direct,
+        shared_memory,
+
+        pub const default = .shared_memory;
+    };
+
+    transmit_mode: TransmitMode = .detect,
+    use_tmux_passthrough: ?bool = null,
+    esc_char: []const u8 = "\x1b",
+};
+
 const name_prefix = "occulo-occulis-term-write";
-pub fn printKittyImage(w: *Io.Writer, image: KittyImage) !void {
+pub fn printKittyImage(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
+    var new_options = options;
+    if (new_options.use_tmux_passthrough == null)
+        new_options.use_tmux_passthrough = std.process.hasNonEmptyEnvVarConstant("TMUX");
+    if (new_options.use_tmux_passthrough.?)
+        new_options.esc_char = "\x1b\x1b";
+
+    return switch (new_options.transmit_mode) {
+        .detect => {
+            const transmit_mode: PrintOptions.TransmitMode = transmit_mode: {
+                var stack = std.heap.stackFallback(256, Allocator.failing);
+                const fba = stack.get();
+                const env_var = std.process.getEnvVarOwned(fba, "KITTY_TRANSMIT_MODE") catch |err| switch (err) {
+                    error.OutOfMemory, error.EnvironmentVariableNotFound => {
+                        break :transmit_mode .default;
+                    },
+                    error.InvalidWtf8 => unreachable, // windows? lolnothx
+
+                };
+
+                if (std.ascii.eqlIgnoreCase(env_var, "direct")) break :transmit_mode .direct;
+                if (std.ascii.eqlIgnoreCase(env_var, "shared_memory")) break :transmit_mode .shared_memory;
+                break :transmit_mode .default;
+            };
+            new_options.transmit_mode = transmit_mode;
+            return printKittyImage(w, image, new_options);
+        },
+        .direct => return printDirect(w, image, new_options),
+        .shared_memory => return printShm(w, image, new_options),
+    };
+}
+
+fn printDirect(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
+    const encode_len = std.base64.standard.Encoder.calcSize(image.buffer.len);
+    const num_chunks = std.math.divCeil(usize, encode_len, 4096) catch unreachable;
+
+    var offset: usize = 0;
+    var chunk_idx: usize = 0;
+    var buffer = image.buffer;
+    while (buffer.len > 0) {
+        var chunker = std.mem.window(u8, buffer, 3, 3);
+        var written: Io.Limit = .limited(4096);
+        var temp: [5]u8 = undefined;
+
+        if (options.use_tmux_passthrough.?)
+            try w.print("\x1bPtmux;", .{});
+
+        if (chunk_idx == 0) {
+            try w.print("{s}_Ga=T,f={f},i={},s={},v={},m=1,q=2;", .{
+                options.esc_char,
+                image.color_space,
+                image.id,
+                image.width,
+                image.height,
+            });
+        } else {
+            try w.print("{s}_Gm={s},q=2;", .{ options.esc_char, if (chunk_idx < num_chunks - 1) "1" else "0" });
+        }
+
+        while (chunker.next()) |chunk| {
+            const encoded = std.base64.standard.Encoder.encode(&temp, chunk);
+            if (written.subtract(encoded.len)) |new_limit| {
+                try w.writeAll(encoded);
+                written = new_limit;
+                offset += chunk.len;
+                continue;
+            }
+
+            break;
+        }
+
+        try w.print("{s}\\", .{options.esc_char});
+        if (options.use_tmux_passthrough.?)
+            try w.print("\x1b\\", .{});
+
+        chunk_idx += 1;
+        buffer = image.buffer[offset..];
+    }
+}
+
+fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     var name_buf: [std.Io.Dir.max_name_bytes]u8 = undefined;
     const name = std.fmt.bufPrintZ(&name_buf, name_prefix ++ "-{}", .{image.buffer.len}) catch |err| switch (err) {
         error.NoSpaceLeft => unreachable,
     };
+
+    log.debug("printing kitty image with shm name={s}", .{name});
 
     const fd = posix.system.shm_open(
         name,
@@ -185,24 +282,23 @@ pub fn printKittyImage(w: *Io.Writer, image: KittyImage) !void {
     @memcpy(mmap_buffer, image.buffer);
 
     // try w.print("\x1b_Ga=T,t=s,f=24,s={},v={},X={},Y={},r={},c={};{b64}\x1b\\", .{
-    const use_tmux_passthrough = std.process.hasNonEmptyEnvVarConstant("TMUX");
-    const esc_char = if (use_tmux_passthrough) "\x1b\x1b" else "\x1b";
-    const write_prefix = if (use_tmux_passthrough) "\x1bPtmux;" else "";
-    const write_suffix = if (use_tmux_passthrough) "\x1b\\" else "";
+    if (options.use_tmux_passthrough.?)
+        try w.print("\x1bPtmux;", .{});
 
-    try w.print("{s}{s}_Ga=T,f={f},i={},s={},v={},t=s;{b64}{s}\\{s}", .{
-        write_prefix,
-        esc_char,
+    try w.print("{s}_Ga=T,f={f},i={},s={},v={},t=s,q=2;{b64}{s}\\", .{
+        options.esc_char,
         image.color_space,
         image.id,
         image.width,
         image.height,
         name,
-        esc_char,
-        write_suffix,
+        options.esc_char,
     });
+
+    if (options.use_tmux_passthrough.?)
+        try w.print("\x1b\\", .{});
 }
 
-pub fn deleteKittyProtoImages(w: *Io.Writer) !void {
+pub fn deleteKittyImages(w: *Io.Writer) !void {
     try w.writeAll("\x1b_Ga=d,d=A\x1b\\");
 }

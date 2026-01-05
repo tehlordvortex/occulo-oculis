@@ -26,9 +26,29 @@ const ErrorHandler = struct {
     inline fn checkFatalError(self: *ErrorHandler) bool {
         return c.setjmp(&self.setjmp_buffer) == 1;
     }
+
+    fn errorExit(common: [*c]c.jpeg_common_struct) callconv(.c) void {
+        outputMessage(common);
+
+        const jerr: *c.jpeg_error_mgr = @ptrCast(@alignCast(common.*.err));
+        const mgr: *ErrorHandler = @fieldParentPtr("jerr", jerr);
+        c.longjmp(&mgr.setjmp_buffer, 1);
+    }
+
+    fn outputMessage(common: [*c]c.jpeg_common_struct) callconv(.c) void {
+        var msg_buffer: [c.JMSG_LENGTH_MAX]u8 = undefined;
+        const formatMessage = common.*.err.*.format_message.?;
+        formatMessage(common, &msg_buffer);
+
+        // the err log causes the test to fail - https://github.com/ziglang/zig/issues/5738
+        if (@import("builtin").is_test) {
+            log.warn("{s}", .{msg_buffer});
+        } else {
+            log.err("{s}", .{msg_buffer});
+        }
+    }
 };
 
-// TODO: the err log causes this to fail
 test ErrorHandler {
     var dc_info = std.mem.zeroes(c.jpeg_decompress_struct);
     var err_handler: ErrorHandler = .init();
@@ -37,30 +57,8 @@ test ErrorHandler {
         return;
     }
 
-    errorExit(@ptrCast(&dc_info));
+    ErrorHandler.errorExit(@ptrCast(&dc_info));
     return error.TestFailed;
-}
-
-pub fn init() !void {
-    // _ = c.jpeg_std_error(&Self.jerr);
-    // Self.jerr.error_exit = &errorExit;
-    // Self.jerr.output_message = &outputMessage;
-    return;
-}
-
-fn errorExit(common: [*c]c.jpeg_common_struct) callconv(.c) void {
-    outputMessage(common);
-
-    const jerr: *c.jpeg_error_mgr = @ptrCast(@alignCast(common.*.err));
-    const mgr: *ErrorHandler = @fieldParentPtr("jerr", jerr);
-    c.longjmp(&mgr.setjmp_buffer, 1);
-}
-
-fn outputMessage(common: [*c]c.jpeg_common_struct) callconv(.c) void {
-    var msg_buffer: [c.JMSG_LENGTH_MAX]u8 = undefined;
-    const formatMessage = common.*.err.*.format_message.?;
-    formatMessage(common, &msg_buffer);
-    log.err("{s}", .{msg_buffer});
 }
 
 pub fn decompress(allocator: std.mem.Allocator, image: []const u8) ![]u8 {
@@ -179,7 +177,6 @@ pub fn compress(allocator: std.mem.Allocator, options: CompressOptions) ![]u8 {
 
     c.jpeg_finish_compress(&c_info);
     if (!allocator.resize(mem, out_len)) {
-        std.log.debug("jpeg.compress: resize failed, reallocating", .{});
         mem = try allocator.realloc(mem, out_len);
     }
 

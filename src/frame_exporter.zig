@@ -46,11 +46,8 @@ pub fn main() !void {
     try future.cancel(io);
 }
 
-const MJPEG: v4l2.FourCC = .fromStr("MJPG");
 fn juicyMain(allocator: Allocator, io: Io) !void {
     defer HaltFlag.event.set(io);
-
-    try jpeg.init();
 
     var env_map = try std.process.getEnvMap(allocator);
     defer env_map.deinit();
@@ -66,7 +63,7 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
     defer cam.deinit();
 
     const cam_fmt = cam.setFormat(.{
-        .pixel_format = MJPEG,
+        .pixel_format = .fromStr("MJPG"),
         .width = app_config.width,
         .height = app_config.height,
     }) catch |err| switch (err) {
@@ -110,19 +107,20 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
     app_ctx.last_frame = &last_frame;
     defer last_frame.deinit();
 
-    var camera_fut = try io.concurrent(runCamera, .{
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    try group.concurrent(io, runCamera, .{
         &app_ctx,
         &cam,
         frame_buffer[app_config.raw_frame_size..],
     });
-    defer camera_fut.cancel(io);
 
-    var conns_fut = try io.concurrent(handleConnections, .{
+    try group.concurrent(io, handleConnections, .{
         &app_ctx,
         &server,
         &connections,
     });
-    defer conns_fut.cancel(io);
 
     try cam.startStreaming();
     std.log.info("streaming camera={s} n_buffers={} format={f} width={} height={}", .{
@@ -133,7 +131,7 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
         app_config.height,
     });
 
-    HaltFlag.event.wait(io) catch return;
+    group.await(io) catch return;
 }
 
 const AppConfig = struct {
