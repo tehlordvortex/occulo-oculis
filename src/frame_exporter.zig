@@ -18,6 +18,8 @@ const HaltFlag = util.HaltFlag;
 const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 const panicErr = util.panicErr;
 
+const Logging = @import("Logging.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }
@@ -37,6 +39,8 @@ pub fn main() !void {
     defer threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
+
+    try Logging.init(allocator, io, .{ .existing_file = Io.File.stderr() });
 
     HaltFlag.init(io);
     defer HaltFlag.deinit();

@@ -9,7 +9,6 @@ var file: Io.File = undefined;
 var writer: Io.File.Writer = undefined;
 var mutex: Io.Mutex = .init;
 var mode: Io.Terminal.Mode = .no_color;
-var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
 pub fn ScopedWriter(comptime level: std.log.Level, comptime scope: @EnumLiteral()) type {
     return Writer(level, scope, std.options.logFn);
@@ -19,6 +18,7 @@ pub fn DefaultWriter(comptime level: std.log.Level) type {
 }
 
 /// Fowards written data to the logger, line by line.
+/// Buffers data until a newline is encountered.
 /// `flush` on the interface is a no-op and is not necessary.
 pub fn Writer(
     comptime level: std.log.Level,
@@ -44,7 +44,7 @@ pub fn Writer(
             };
         }
 
-        /// Asserts that all data has been forwarded to the logFn, or
+        /// Asserts that all data has been forwarded to the logFunc, or
         /// cleared manually
         pub fn finish(self: *@This()) void {
             assert(self.allocating_writer.writer.buffer.len == 0); // Left-over data in the buffer not terminated by a newline
@@ -53,7 +53,7 @@ pub fn Writer(
         }
 
         /// Frees the memory used by the allocating_writer.
-        /// Discards any data that hasn't been forwarded to the logFn
+        /// Discards any data that hasn't been forwarded to the logFunc
         pub fn clear(self: *@This()) void {
             if (self.allocating_writer.writer.buffer.len == 0) return;
 
@@ -117,7 +117,7 @@ pub fn logFn(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    const now = Io.Clock.now(.real, io) catch unreachable; // duh
+    const now = Io.Clock.now(.real, io) catch unreachable; // duh (not really but essentially)
 
     const prev_cancel_prot = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev_cancel_prot);
@@ -130,7 +130,7 @@ pub fn logFn(
 
     const err = err: {
         const terminal: Io.Terminal = .{
-            .mode = mode,
+            .mode = logTerminalMode(),
             .writer = &writer.interface,
         };
         logFileTerminal(
@@ -189,23 +189,40 @@ pub fn logTerminalMode() Io.Terminal.Mode {
     return mode;
 }
 
+pub const LogFile = union(enum) {
+    path: []const u8,
+    existing_file: Io.File,
+};
+
 /// NOT threadsafe. allocator must be threadsafe, as it is used by default for Writer instances
-pub fn init(allocator_: Allocator, io_: Io) !void {
+pub fn init(allocator_: Allocator, io_: Io, log_file: LogFile) !void {
     io = io_;
     allocator = allocator_;
+    var chosen_log_file = log_file;
 
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&path_buf);
     const log_file_env: ?[]u8 = std.process.getEnvVarOwned(fba.allocator(), "LOG_FILE") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
         else => return err,
     };
-    const log_file_path = log_file_env orelse "frame_reader.log";
 
-    file = try std.Io.Dir.createFileAbsolute(io, log_file_path, .{
-        .read = true,
-        .truncate = false,
-    });
-    errdefer file.close(io);
+    file = file: {
+        if (log_file_env) |path| {
+            chosen_log_file = .{ .path = path };
+        }
+
+        switch (chosen_log_file) {
+            .path => |path| break :file try std.Io.Dir.createFileAbsolute(io, path, .{
+                .truncate = false,
+            }),
+            .existing_file => |existing_file| break :file existing_file,
+        }
+    };
+    errdefer switch (chosen_log_file) {
+        .existing_file => {},
+        .path => |_| file.close(io),
+    };
 
     mode = try .detect(
         io,
@@ -214,14 +231,18 @@ pub fn init(allocator_: Allocator, io_: Io) !void {
         std.process.hasNonEmptyEnvVarConstant("CLICOLOR_FORCE"),
     );
 
-    const length = try file.length(io);
+    const length = file.length(io) catch |err| switch (err) {
+        error.Streaming => 0,
+        else => return err,
+    };
     writer = .{
         .io = io,
         .file = file,
         .interface = Io.File.Writer.initInterface(&.{}),
         .mode = .streaming,
     };
-    try writer.seekTo(length);
+    if (length > 0)
+        try writer.seekTo(length);
 }
 
 test {
@@ -234,8 +255,6 @@ test Writer {
     std.testing.log_level = .debug;
 
     const TestLogger = struct {
-        var line: []const u8 = undefined;
-
         fn testLogFn(
             comptime level: std.log.Level,
             comptime scope: @EnumLiteral(),

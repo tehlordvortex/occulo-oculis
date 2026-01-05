@@ -40,7 +40,7 @@ pub fn main() !void {
     defer threaded.deinit();
     const io = threaded.io();
 
-    try Logging.init(allocator, io);
+    try Logging.init(allocator, io, .{ .path = "frame_reader.log" });
 
     HaltFlag.init(io);
     defer HaltFlag.deinit();
