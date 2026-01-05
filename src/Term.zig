@@ -90,8 +90,15 @@ pub fn deinit() void {
 }
 
 /// Clear screen + scrollback.
-pub fn clear(w: *Io.Writer) !void {
-    try w.writeAll("\x1B[2J\x1B[3J");
+pub fn clear(w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll("\x1b[2J\x1b[3J");
+}
+
+pub fn moveCursorHome(w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll("\x1b[H");
+}
+pub fn moveCursor(w: *Io.Writer, row: u16, col: u16) Io.Writer.Error!void {
+    try w.print("\x1b[{};{}H\x1b[{};{}f", .{ row, col, row, col });
 }
 
 pub const KittyImage = struct {
@@ -181,6 +188,8 @@ pub fn printKittyImage(w: *Io.Writer, image: KittyImage, options: PrintOptions) 
 
                 if (std.ascii.eqlIgnoreCase(env_var, "direct")) break :transmit_mode .direct;
                 if (std.ascii.eqlIgnoreCase(env_var, "shared_memory")) break :transmit_mode .shared_memory;
+
+                log.debug("ignoring unrecognized KITTY_TRANSMIT_MODE={s}", .{env_var});
                 break :transmit_mode .default;
             };
             new_options.transmit_mode = transmit_mode;
@@ -207,10 +216,10 @@ fn printDirect(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
             try w.print("\x1bPtmux;", .{});
 
         if (chunk_idx == 0) {
-            try w.print("{s}_Ga=T,f={f},i={},s={},v={},m=1,q=2;", .{
+            try w.print("{s}_Gi={},f={f},s={},v={},p=1,m=1,q=2;", .{
                 options.esc_char,
-                image.color_space,
                 image.id,
+                image.color_space,
                 image.width,
                 image.height,
             });
@@ -237,6 +246,14 @@ fn printDirect(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
         chunk_idx += 1;
         buffer = image.buffer[offset..];
     }
+
+    if (options.use_tmux_passthrough.?)
+        try w.print("\x1bPtmux;", .{});
+
+    try w.print("{s}_Ga=p,i={},p=1,q=2;{s}\\", .{ options.esc_char, image.id, options.esc_char });
+
+    if (options.use_tmux_passthrough.?)
+        try w.print("\x1b\\", .{});
 }
 
 fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {

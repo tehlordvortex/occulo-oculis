@@ -143,6 +143,7 @@ fn runClient(
         stdout.interface.flush() catch unreachable;
     }
 
+    const image_id = Term.KittyImage.nextId();
     while (true) {
         defer _ = arena.reset(.retain_capacity);
 
@@ -201,8 +202,8 @@ fn runClient(
 
         const image = try turbojpeg.decompress(arena.allocator(), frame, .RGB);
 
-        const kitty_image: Term.KittyImage = .{ .id = Term.KittyImage.nextId(), .buffer = image.buffer, .width = image.width, .height = image.height };
-        try Term.clear(&stdout.interface);
+        const kitty_image: Term.KittyImage = .{ .id = image_id, .buffer = image.buffer, .width = image.width, .height = image.height };
+        try Term.moveCursorHome(&stdout.interface);
         try Term.printKittyImage(&stdout.interface, kitty_image, .{});
         try stdout.interface.flush();
     }
