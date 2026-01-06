@@ -36,7 +36,7 @@ const ErrorHandler = struct {
     }
 
     fn outputMessage(common: [*c]c.jpeg_common_struct) callconv(.c) void {
-        var msg_buffer: [c.JMSG_LENGTH_MAX]u8 = undefined;
+        var msg_buffer: [c.JMSG_LENGTH_MAX]u8 = @splat(0);
         const formatMessage = common.*.err.*.format_message.?;
         formatMessage(common, &msg_buffer);
 

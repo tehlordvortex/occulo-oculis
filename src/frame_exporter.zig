@@ -36,6 +36,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     threaded = .init(allocator, .{});
+    threaded.setAsyncLimit(.limited(threaded.async_limit.toInt().? + 5));
     defer threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();

@@ -143,7 +143,7 @@ pub const KittyImage = struct {
             break :seed seed;
         });
         var rand = prng.random();
-        return 1 + rand.int(Id);
+        return 1 + rand.uintLessThanBiased(Id, std.math.maxInt(Id));
     }
 
     pub fn format(self: KittyImage, w: *Io.Writer) Io.Writer.Error!void {

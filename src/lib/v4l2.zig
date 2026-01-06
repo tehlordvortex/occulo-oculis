@@ -138,7 +138,7 @@ pub fn deinit(self: *Self) void {
 
 pub const FormatDescription = struct {
     pixel_format: FourCC,
-    description: [32]u8,
+    description: []const u8,
     flags: packed struct {
         compressed: bool,
     },
@@ -163,9 +163,10 @@ pub fn getFormats(self: *Self, allocator: mem.Allocator) ![]FormatDescription {
             break;
         }
 
+        const desc_ptr: [*:0]u8 = @ptrCast(@alignCast(&desc.description));
         const fd: FormatDescription = .{
             .pixel_format = @bitCast(desc.pixelformat),
-            .description = desc.description,
+            .description = std.mem.span(desc_ptr),
             .flags = .{
                 .compressed = (desc.flags & c.V4L2_FMT_FLAG_COMPRESSED) != 0,
             },
@@ -318,7 +319,7 @@ pub fn nextFrame(self: *Self) !Frame {
 }
 
 pub const Control = struct {
-    query: c.v4l2_queryctrl,
+    query: c.v4l2_query_ext_ctrl,
     name: []const u8,
     disabled: bool,
 };
@@ -327,10 +328,14 @@ pub fn getControls(self: *Self, allocator: Allocator) ![]Control {
     var list: std.ArrayList(Control) = .empty;
     errdefer list.deinit(allocator);
 
-    var query_ctrl: c.v4l2_queryctrl = mem.zeroes(c.v4l2_queryctrl);
-    query_ctrl.id = c.V4L2_CTRL_FLAG_NEXT_CTRL | c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
+    var query_ctrl = mem.zeroes(c.v4l2_query_ext_ctrl);
+    // query_ctrl.id = c.V4L2_CTRL_FLAG_NEXT_CTRL | c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
     while (true) {
-        self.xioctl(c.VIDIOC_QUERYCTRL, &query_ctrl) catch break;
+        log.debug("pre id={}", .{query_ctrl.id});
+        query_ctrl.id |= c.V4L2_CTRL_FLAG_NEXT_CTRL;
+        query_ctrl.id |= c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
+        log.debug("post id={}", .{query_ctrl.id});
+        self.xioctl(c.VIDIOC_QUERY_EXT_CTRL, &query_ctrl) catch break;
 
         const name_ptr: [*:0]u8 = @ptrCast(@alignCast(&query_ctrl.name));
         const ctrl: Control = .{
@@ -341,7 +346,6 @@ pub fn getControls(self: *Self, allocator: Allocator) ![]Control {
         log.debug("found control camera={s} name={s} ctrl={}", .{ self.path, ctrl.name, ctrl });
 
         try list.append(allocator, ctrl);
-        query_ctrl.id |= c.V4L2_CTRL_FLAG_NEXT_CTRL | c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
     }
 
     return list.toOwnedSlice(allocator);
@@ -359,7 +363,7 @@ fn xioctl(self: *Self, request: u32, arg: *anyopaque) IoctlError!void {
             .SUCCESS => return,
             .INTR => continue,
             .AGAIN => continue,
-            else => |e| util.unexpectedErrno(log_scope, e) catch |err| switch (err) {
+            else => |e| return util.unexpectedErrno(log_scope, e) catch |err| switch (err) {
                 error.Unexpected => return error.IoctlFailed,
             },
         }
