@@ -25,7 +25,10 @@ test {
 }
 
 var threaded: Threaded = .init_single_threaded;
-pub const std_options: std.Options = .{};
+pub const std_options: std.Options = .{
+    .logFn = Logging.logFn,
+    .logTerminalMode = Logging.logTerminalMode,
+};
 pub const std_options_debug_threaded_io = &threaded;
 pub const std_options_debug_io = threaded.io();
 
@@ -42,6 +45,7 @@ pub fn main() !void {
     const io = threaded.io();
 
     try Logging.init(allocator, io, .{ .existing_file = Io.File.stderr() });
+    defer Logging.deinit();
 
     HaltFlag.init(io);
     defer HaltFlag.deinit();
@@ -273,6 +277,7 @@ const SharedFrame = struct {
             self.jpeg_buffer = try turbojpeg.compress(decompressed.buffer, .{
                 .width = self.app_config.width,
                 .height = self.app_config.height,
+                .quality = 90,
                 .pixel_format = .RGB,
                 .output_pixel_format = .RGB,
             });
@@ -323,6 +328,7 @@ fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) void {
             }
         }
         last_frame.notify();
+        std.log.debug("last_frame.notify frame.len={}", .{jpeg_frame.len});
 
         // var fba = std.heap.FixedBufferAllocator.init(frame_buffer);
         // const raw_frame = turbojpeg.decompress(
@@ -926,6 +932,8 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
                         if (app_ctx.config.log_requests) logRequest(connection, .ok);
                         return error.Canceled;
                     };
+
+                    std.log.debug("sent frame frame.len={} client={f}", .{ image.len, connection.reader.stream.socket.address });
                 }
 
                 const args = .{ connections, connection };

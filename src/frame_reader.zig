@@ -41,6 +41,7 @@ pub fn main() !void {
     const io = threaded.io();
 
     try Logging.init(allocator, io, .{ .path = "frame_reader.log" });
+    defer Logging.deinit();
 
     HaltFlag.init(io);
     defer HaltFlag.deinit();
@@ -144,6 +145,8 @@ fn runClient(
     }
 
     const image_id = Term.KittyImage.nextId();
+    try Term.clear(&stdout.interface);
+
     while (true) {
         defer _ = arena.reset(.retain_capacity);
 

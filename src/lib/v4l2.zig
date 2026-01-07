@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const c = @import("../lib.zig").c;
 const util = @import("../util.zig");
 
-const BUFFER_COUNT = 2;
+const BUFFER_COUNT = 4;
 const log_scope = .v4l2;
 const log = std.log.scoped(log_scope);
 const native_endian = @import("builtin").target.cpu.arch.endian();
@@ -106,12 +106,13 @@ pub fn open(allocator: Allocator, io: Io, path: []const u8) !Self {
         self.cropcap = cropcap;
     }
 
-    log.debug("opened camera={s} driver={s} version={} card={s} cropcap={any}", .{
+    log.debug("opened camera={s} driver={s} card={s} cropcap={any} bus_info={s} version={} ", .{
         path,
         self.cap.driver,
-        self.cap.version,
         self.cap.card,
         self.cropcap,
+        self.cap.bus_info,
+        self.cap.version,
     });
     return self;
 }
@@ -122,19 +123,6 @@ pub fn deinit(self: *Self) void {
     self.allocator.free(self.path);
     self.file.close(self.io);
 }
-
-// pub const PixelFormat = enum(FourCC) {
-//     MJPEG = FourCC.from("MJPG"),
-//     YUYV = FourCC.from(""),
-//     H264 = c.V4L2_PIX_FMT_H264,
-
-//     pub fn fromRaw(raw: c_uint) !PixelFormat {
-//         return switch (raw) {
-//             c.V4L2_PIX_FMT_MJPEG, c.V4L2_PIX_FMT_YUYV, c.V4L2_PIX_FMT_H264 => @enumFromInt(raw),
-//             else => error.UnknownPixelFormat,
-//         };
-//     }
-// };
 
 pub const FormatDescription = struct {
     pixel_format: FourCC,
@@ -329,12 +317,9 @@ pub fn getControls(self: *Self, allocator: Allocator) ![]Control {
     errdefer list.deinit(allocator);
 
     var query_ctrl = mem.zeroes(c.v4l2_query_ext_ctrl);
-    // query_ctrl.id = c.V4L2_CTRL_FLAG_NEXT_CTRL | c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
     while (true) {
-        log.debug("pre id={}", .{query_ctrl.id});
         query_ctrl.id |= c.V4L2_CTRL_FLAG_NEXT_CTRL;
         query_ctrl.id |= c.V4L2_CTRL_FLAG_NEXT_COMPOUND;
-        log.debug("post id={}", .{query_ctrl.id});
         self.xioctl(c.VIDIOC_QUERY_EXT_CTRL, &query_ctrl) catch break;
 
         const name_ptr: [*:0]u8 = @ptrCast(@alignCast(&query_ctrl.name));

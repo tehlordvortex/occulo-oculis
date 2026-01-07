@@ -2,12 +2,18 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const SinglyLinkedList = std.SinglyLinkedList;
+const DoublyLinkedList = std.DoublyLinkedList;
+
+const util = @import("util.zig");
+const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 
 var allocator: Allocator = undefined;
 var io: Io = undefined;
 var file: Io.File = undefined;
 var writer: Io.File.Writer = undefined;
 var mutex: Io.Mutex = .init;
+var cond: Io.Condition = .init;
 var mode: Io.Terminal.Mode = .no_color;
 
 pub fn ScopedWriter(comptime level: std.log.Level, comptime scope: @EnumLiteral()) type {
@@ -111,6 +117,31 @@ pub fn Writer(
     };
 }
 
+var worker_running: std.atomic.Value(bool) = .init(false);
+var pending_writes: DoublyLinkedList = .{};
+var worker_future: Io.Future(void) = undefined;
+
+const PendingWrite = struct {
+    ts: Io.Timestamp,
+    alloc_len: usize,
+    node: DoublyLinkedList.Node = .{},
+    write: *const fn (pw: *const PendingWrite) void,
+
+    const alignment: std.mem.Alignment = .of(PendingWrite);
+
+    fn do(self: *PendingWrite) void {
+        self.write(self);
+
+        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
+        allocator.free(base[0..self.alloc_len]);
+    }
+
+    fn message(self: *const PendingWrite) []const u8 {
+        const base: [*]const u8 = @ptrCast(self);
+        return (base + @sizeOf(PendingWrite))[0 .. self.alloc_len - @sizeOf(PendingWrite)];
+    }
+};
+
 pub fn logFn(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
@@ -118,53 +149,66 @@ pub fn logFn(
     args: anytype,
 ) void {
     const now = Io.Clock.now(.real, io) catch unreachable; // duh (not really but essentially)
+    if (std.process.hasNonEmptyEnvVarConstant("LOG_SYNC") or worker_running.load(.acquire) == false) {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
 
+        return logWithFormat(now, level, scope, format, args) catch
+            std.log.defaultLog(level, scope, format, args);
+    }
+
+    const WriteCallback = struct {
+        fn write(pw: *const PendingWrite) void {
+            return logPreformatted(pw.ts, level, scope, pw.message()) catch
+                std.log.defaultLog(level, scope, "[{}] {s}", .{ pw.ts.toMilliseconds(), pw.message() });
+        }
+    };
+
+    var log_buf: [32 * 1024]u8 = undefined;
+    var printed = std.fmt.bufPrint(&log_buf, format, args) catch {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+
+        return logWithFormat(now, level, scope, format, args) catch
+            std.log.defaultLog(level, scope, format, args);
+    };
+
+    const alloc_len = @sizeOf(PendingWrite) + printed.len;
+    const bytes = allocator.alignedAlloc(u8, PendingWrite.alignment, alloc_len) catch {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+
+        return logPreformatted(now, level, scope, printed) catch
+            std.log.defaultLog(level, scope, "[{}] {s}", .{ now.toMilliseconds(), printed });
+    };
+    errdefer allocator.free(bytes);
+
+    const message = bytes[@sizeOf(PendingWrite)..];
+    @memcpy(message, printed);
+
+    const pw: *PendingWrite = @ptrCast(@alignCast(bytes.ptr));
+    pw.* = .{
+        .ts = now,
+        .alloc_len = alloc_len,
+        .write = &WriteCallback.write,
+    };
+
+    {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        pending_writes.append(&pw.node);
+    }
+    cond.signal(io);
+}
+
+fn logPreformatted(now: Io.Timestamp, comptime level: std.log.Level, comptime scope: @EnumLiteral(), str: []const u8) Io.Writer.Error!void {
     const prev_cancel_prot = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev_cancel_prot);
 
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-
-    var buffer: [64]u8 = undefined;
-    writer.interface.buffer = &buffer;
-
-    const err = err: {
-        const terminal: Io.Terminal = .{
-            .mode = logTerminalMode(),
-            .writer = &writer.interface,
-        };
-        logFileTerminal(
-            terminal,
-            now,
-            level,
-            scope,
-            format,
-            args,
-        ) catch |err| break :err err;
-        writer.interface.flush() catch |err| break :err err;
-
-        writer.interface.end = 0;
-        writer.interface.buffer = &.{};
-
-        return;
+    const t: Io.Terminal = .{
+        .mode = logTerminalMode(),
+        .writer = &writer.interface,
     };
-    switch (err) {
-        error.WriteFailed => switch (writer.err.?) {
-            error.Canceled => unreachable, // cancelation blocked
-            else => std.log.defaultLog(level, scope, format, args),
-        },
-    }
-}
-
-fn logFileTerminal(
-    t: Io.Terminal,
-    now: Io.Timestamp,
-    comptime level: std.log.Level,
-    comptime scope: @EnumLiteral(),
-    comptime format: []const u8,
-    args: anytype,
-) std.Io.Writer.Error!void {
-    try t.writer.print("[{}] ", .{now.toMilliseconds()});
 
     t.setColor(switch (level) {
         .err => .red,
@@ -179,7 +223,41 @@ fn logFileTerminal(
     t.setColor(.dim) catch {};
     t.setColor(.bold) catch {};
     if (scope != .default) try t.writer.print("({t})", .{scope});
-    try t.writer.writeAll(": ");
+    try t.writer.print(": [{}] ", .{now.toMilliseconds()});
+    t.setColor(.reset) catch {};
+
+    try t.writer.print("{s}\n", .{str});
+}
+
+fn logWithFormat(
+    now: Io.Timestamp,
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) Io.Writer.Error!void {
+    const prev_cancel_prot = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev_cancel_prot);
+
+    const t: Io.Terminal = .{
+        .mode = logTerminalMode(),
+        .writer = &writer.interface,
+    };
+
+    t.setColor(switch (level) {
+        .err => .red,
+        .warn => .yellow,
+        .info => .green,
+        .debug => .magenta,
+    }) catch {};
+    t.setColor(.bold) catch {};
+    try t.writer.writeAll(level.asText());
+    t.setColor(.reset) catch {};
+
+    t.setColor(.dim) catch {};
+    t.setColor(.bold) catch {};
+    if (scope != .default) try t.writer.print("({t})", .{scope});
+    try t.writer.print(": [{}] ", .{now.toMilliseconds()});
     t.setColor(.reset) catch {};
 
     try t.writer.print(format ++ "\n", args);
@@ -243,6 +321,37 @@ pub fn init(allocator_: Allocator, io_: Io, log_file: LogFile) !void {
     };
     if (length > 0)
         try writer.seekTo(length);
+
+    worker_future = try io.concurrent(worker, .{});
+}
+
+/// NOT threadsafe.
+pub fn deinit() void {
+    worker_future.cancel(io);
+
+    while (pending_writes.popFirst()) |node| {
+        var pending_write: *PendingWrite = @alignCast(@fieldParentPtr("node", node));
+        pending_write.do();
+    }
+}
+
+fn worker() void {
+    worker_running.store(true, .release);
+    defer worker_running.store(false, .release);
+
+    mutex.lock(io) catch return;
+    defer mutex.unlock(io);
+
+    while (true) {
+        while (pending_writes.popFirst()) |node| {
+            mutex.unlock(io);
+            var pending_write: *PendingWrite = @alignCast(@fieldParentPtr("node", node));
+            pending_write.do();
+            mutex.lockUncancelable(io);
+        }
+
+        cond.wait(io, &mutex) catch return;
+    }
 }
 
 test {
