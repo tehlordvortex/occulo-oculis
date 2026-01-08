@@ -19,9 +19,14 @@ const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 const panicErr = util.panicErr;
 
 const Logging = @import("Logging.zig");
+const Connections = @import("Connections.zig");
+const Connection = Connections.Connection;
 
 test {
-    std.testing.refAllDecls(@This());
+    _ = lib;
+    _ = util;
+    _ = Logging;
+    _ = Connections;
 }
 
 var threaded: Threaded = .init_single_threaded;
@@ -32,46 +37,60 @@ pub const std_options: std.Options = .{
 pub const std_options_debug_threaded_io = &threaded;
 pub const std_options_debug_io = threaded.io();
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     var gpa: std.heap.GeneralPurposeAllocator(.{}) = .init;
     gpa.backing_allocator = std.heap.c_allocator;
     defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
-    threaded = .init(allocator, .{});
+    threaded = .init(allocator, .{
+        .environ = init.environ,
+    });
     threaded.setAsyncLimit(.limited(threaded.async_limit.toInt().? + 5));
     defer threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
 
-    try Logging.init(allocator, io, .{ .existing_file = Io.File.stderr() });
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+
+    var environ_map = try init.environ.createMap(arena.allocator());
+    const full_init: std.process.Init = .{
+        .gpa = allocator,
+        .io = io,
+        .arena = &arena,
+        .minimal = init,
+        .environ_map = &environ_map,
+        .preopens = try .init(arena.allocator()),
+    };
+
+    try Logging.init(full_init, .{ .existing_file = Io.File.stderr() });
     defer Logging.deinit();
 
-    HaltFlag.init(io);
+    HaltFlag.init(full_init);
     defer HaltFlag.deinit();
 
-    var future = try io.concurrent(juicyMain, .{ allocator, io });
+    var future = try io.concurrent(juicyMain, .{full_init});
     HaltFlag.event.waitUncancelable(io);
     try future.cancel(io);
 }
 
-fn juicyMain(allocator: Allocator, io: Io) !void {
+fn juicyMain(init: std.process.Init) !void {
+    const allocator, const io = .{ init.gpa, init.io };
     defer HaltFlag.event.set(io);
 
-    var env_map = try std.process.getEnvMap(allocator);
-    defer env_map.deinit();
-
-    const app_config = try loadConfigFromEnv(env_map);
+    const app_config = try loadConfigFromEnv(init.environ_map);
+    std.log.debug("loaded config from env config={f}", .{app_config});
 
     const address = try net.IpAddress.parse("::", app_config.port);
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     std.log.info("listening addr={f}", .{address});
 
-    var cam = try v4l2.open(allocator, io, app_config.camera);
+    var cam = try v4l2.open(allocator, io, app_config.camera_dev);
     defer cam.deinit();
 
-    const cam_fmt = cam.setFormat(.{
+    _ = cam.setFormat(.{
         .pixel_format = .fromStr("MJPG"),
         .width = app_config.width,
         .height = app_config.height,
@@ -79,6 +98,7 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
         error.SetFormatFailed => {
             const formats = try cam.getFormats(allocator);
             defer allocator.free(formats);
+
             std.log.err("mjpeg format unsupported, supported formats: {any}", .{formats});
             return error.MJPEGUnsupported;
         },
@@ -88,10 +108,10 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
         },
     };
 
-    // const controls = try cam.getControls(allocator);
-    // defer allocator.free(controls);
+    const controls = try cam.getControls(allocator);
+    defer allocator.free(controls);
 
-    const buf_count = try cam.requestAndQueueBuffers();
+    _ = try cam.requestAndQueueBuffers();
     defer cam.releaseBuffers();
 
     var frame_buffer = try allocator.alloc(u8, app_config.raw_frame_size * 2);
@@ -131,25 +151,33 @@ fn juicyMain(allocator: Allocator, io: Io) !void {
         &connections,
     });
 
-    try cam.startStreaming();
-    std.log.info("streaming camera={s} n_buffers={} format={f} width={} height={}", .{
-        app_config.camera,
-        buf_count,
-        cam_fmt.pixel_format,
-        app_config.width,
-        app_config.height,
-    });
-
     group.await(io) catch return;
 }
 
 const AppConfig = struct {
-    camera: []const u8,
+    camera_dev: []const u8,
+    mic_dev: []const u8,
+    mic_ctrl_dev: []const u8,
     raw_frame_size: usize,
     width: u16 = 1280,
     height: u16 = 720,
     port: u16 = 3000,
+    quality: u7 = 80,
     log_requests: bool = false,
+
+    pub fn format(self: *const AppConfig, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print(".{{.port={}, .camera_dev={s}, .mic_dev={s}, .mic_ctrl_dev={s}, .raw_frame_size={}, .width={}, .height={}, .quality={}, .log_requests={}}}", .{
+            self.port,
+            self.camera_dev,
+            self.mic_dev,
+            self.mic_ctrl_dev,
+            self.raw_frame_size,
+            self.width,
+            self.height,
+            self.quality,
+            self.log_requests,
+        });
+    }
 };
 
 const AppContext = struct {
@@ -157,57 +185,101 @@ const AppContext = struct {
     allocator: std.mem.Allocator,
     config: AppConfig,
     last_frame: *SharedFrame,
-    // connections: *Connections,
 };
 
-fn loadConfigFromEnv(env_map: std.process.EnvMap) !AppConfig {
+fn loadConfigFromEnv(env_map: *const std.process.Environ.Map) !AppConfig {
     const pixel_format: turbojpeg.PixelFormat = .RGB;
 
     var config: AppConfig = .{
-        .camera = undefined,
+        .camera_dev = undefined,
+        .mic_dev = undefined,
+        .mic_ctrl_dev = undefined,
         .raw_frame_size = undefined,
     };
     var camera_str: ?[]const u8 = null;
+    var mic_str: ?[]const u8 = null;
+    var mic_ctrl_str: ?[]const u8 = null;
 
     var it = env_map.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "PORT")) {
-            config.port = try std.fmt.parseInt(u16, entry.value_ptr.*, 10);
+            config.port = try std.fmt.parseUnsigned(u16, entry.value_ptr.*, 10);
         }
 
         if (std.mem.eql(u8, entry.key_ptr.*, "WIDTH")) {
-            config.width = try std.fmt.parseInt(u16, entry.value_ptr.*, 10);
+            config.width = try std.fmt.parseUnsigned(u16, entry.value_ptr.*, 10);
             continue;
         }
 
         if (std.mem.eql(u8, entry.key_ptr.*, "HEIGHT")) {
-            config.height = try std.fmt.parseInt(u16, entry.value_ptr.*, 10);
+            config.height = try std.fmt.parseUnsigned(u16, entry.value_ptr.*, 10);
+            continue;
+        }
+
+        if (std.mem.eql(u8, entry.key_ptr.*, "QUALITY")) {
+            config.quality = try std.fmt.parseUnsigned(u7, entry.value_ptr.*, 10);
             continue;
         }
 
         if (std.mem.eql(u8, entry.key_ptr.*, "CAMERA")) {
             camera_str = entry.value_ptr.*;
-            config.camera = entry.value_ptr.*;
+            continue;
+        }
+
+        if (std.mem.eql(u8, entry.key_ptr.*, "MIC")) {
+            mic_str = entry.value_ptr.*;
+            continue;
+        }
+
+        if (std.mem.eql(u8, entry.key_ptr.*, "MIC_CTRL")) {
+            mic_ctrl_str = entry.value_ptr.*;
             continue;
         }
 
         // Akri
-        if (camera_str == null and std.mem.startsWith(u8, entry.key_ptr.*, "UDEV_DEVNODE_")) {
-            camera_str = entry.value_ptr.*;
-            config.camera = entry.value_ptr.*;
+        if (std.mem.startsWith(u8, entry.key_ptr.*, "UDEV_DEVNODE_")) {
+            std.log.debug("found akri env name={s} value={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
+
+            if (std.ascii.startsWithIgnoreCase(entry.value_ptr.*, "/dev/video")) {
+                // Select the first /dev/video* device (e.g. video0 instead of video1)
+                if (camera_str == null or std.ascii.lessThanIgnoreCase(entry.value_ptr.*, camera_str.?)) {
+                    camera_str = entry.value_ptr.*;
+                }
+            } else if (std.ascii.startsWithIgnoreCase(entry.value_ptr.*, "/dev/snd/")) {
+                const basename = std.Io.Dir.path.basename(entry.value_ptr.*);
+                if (std.ascii.startsWithIgnoreCase(basename, "controlC")) {
+                    mic_ctrl_str = entry.value_ptr.*;
+                } else if (std.ascii.startsWithIgnoreCase(basename, "pcmC") and std.ascii.endsWithIgnoreCase(basename, "c")) {
+                    mic_str = entry.value_ptr.*;
+                }
+            }
+
             continue;
         }
 
-        if (std.mem.eql(u8, entry.key_ptr.*, "LOG_REQUESTS")) {
+        if (std.mem.eql(u8, entry.key_ptr.*, "LOG_REQUESTS") and entry.key_ptr.*.len != 0) {
             config.log_requests = true;
         }
     }
 
     if (camera_str == null) {
-        std.log.err("config: neither CAMERA nor UDEV_DEVNODE_* found", .{});
-        return error.MissingCameraPath;
+        std.log.err("config: neither CAMERA nor any UDEV_DEVNODE_* containing a /dev/video* path found", .{});
+        return error.MissingCameraDevice;
     }
 
+    if (mic_str == null) {
+        std.log.err("config: neither MIC nor any UDEV_DEVNODE_* containing a /dev/snd/pcmC*c path found", .{});
+        return error.MissingMicrophoneDevice;
+    }
+
+    if (mic_ctrl_str == null) {
+        std.log.err("config: neither MIC_CTRL nor any UDEV_DEVNODE_* containing a /dev/snd/controlC* path found", .{});
+        return error.MissingMicrophoneControlDevice;
+    }
+
+    config.camera_dev = camera_str.?;
+    config.mic_dev = mic_str.?;
+    config.mic_ctrl_dev = mic_ctrl_str.?;
     config.raw_frame_size = @as(usize, @intCast(config.width)) * config.height * pixel_format.size();
     return config;
 }
@@ -277,7 +349,7 @@ const SharedFrame = struct {
             self.jpeg_buffer = try turbojpeg.compress(decompressed.buffer, .{
                 .width = self.app_config.width,
                 .height = self.app_config.height,
-                .quality = 90,
+                .quality = self.app_config.quality,
                 .pixel_format = .RGB,
                 .output_pixel_format = .RGB,
             });
@@ -290,16 +362,25 @@ const SharedFrame = struct {
 
 const ConnQueue = Io.Queue(net.Stream);
 
-fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) void {
-    defer std.log.debug("runCamera finished", .{});
+fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) Io.Cancelable!void {
+    const io, var last_frame = .{ app_ctx.io, app_ctx.last_frame };
+    defer HaltFlag.event.set(io);
+
+    cam.startStreaming() catch |err| panicErr(err);
     defer cam.stopStreaming() catch |err| panicErr(err);
 
-    const io, var last_frame = .{ app_ctx.io, app_ctx.last_frame };
+    std.log.info("streaming camera={s} n_buffers={} format={f} width={} height={}", .{
+        cam.path,
+        cam.buffers.len,
+        v4l2.FourCC.fromStr("MJPG"),
+        app_ctx.config.width,
+        app_ctx.config.height,
+    });
 
     while (true) {
         var jpeg_frame = jpeg_frame: {
             var frame = cam.nextFrame() catch |err| switch (err) {
-                error.Canceled => break,
+                error.Canceled => return error.Canceled,
                 else => panicErr(err),
             };
             defer frame.deinit();
@@ -316,7 +397,7 @@ fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) void {
         defer if (jpeg_buffer) |buffer| buffer.deinit();
 
         {
-            last_frame.mutex.lock(io) catch break;
+            last_frame.mutex.lock(io) catch |err| return err;
             defer last_frame.mutex.unlock(io);
 
             const buffer = last_frame.buffer[0..jpeg_frame.len];
@@ -329,330 +410,17 @@ fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) void {
         }
         last_frame.notify();
         std.log.debug("last_frame.notify frame.len={}", .{jpeg_frame.len});
-
-        // var fba = std.heap.FixedBufferAllocator.init(frame_buffer);
-        // const raw_frame = turbojpeg.decompress(
-        //     fba.allocator(),
-        //     jpeg_frame,
-        //     .RGB,
-        // ) catch |err| panicErr(err);
-
-        // {
-        //     last_frame.mutex.lock(io) catch break;
-        //     defer last_frame.mutex.unlock(io);
-
-        //     @memcpy(last_frame.buffer, raw_frame.buffer);
-        //     last_frame.image = last_frame.buffer;
-        //     if (last_frame.jpeg_buffer) |buffer| {
-        //         jpeg_buffer = buffer;
-        //         last_frame.jpeg_buffer = null;
-        //     }
-        // }
     }
 }
 
-const RequestContext = struct {
-    ptr: ?*anyopaque,
-    vtable: *const VTable,
-
-    const VTable = struct {
-        deinit: ?*const fn (ctx: ?*anyopaque) void,
-    };
-
-    fn deinit(self: RequestContext) void {
-        if (self.vtable.deinit) |v_deinit| {
-            v_deinit(self.ptr);
-        }
-    }
-
-    fn empty() RequestContext {
-        return .{
-            .ptr = null,
-            .vtable = &.{ .deinit = null },
-        };
-    }
-};
-
-const Connection = struct {
-    io: Io,
-    allocator: Allocator,
-    reader: net.Stream.Reader,
-    writer: net.Stream.Writer,
-    server: http.Server,
-    fba: std.heap.FixedBufferAllocator,
-    concurrent_allocator: util.ConcurrentAllocator,
-    request: ?http.Server.Request = null,
-    head: ?http.Server.Request.Head = null,
-    uri: ?std.Uri = null,
-    request_context: ?RequestContext = null,
-    single_node: SinglyLinkedList.Node = .{},
-    buffer: [extra_alloc_size]u8 = undefined,
-
-    // const alignment: Alignment = .of(Connection);
-    const read_buffer_size = 8 * 1024;
-    const write_buffer_size = 1024;
-    const static_memory_size = 256;
-    // const base_offset = @sizeOf(Connection);
-    const base_offset = 0;
-    const write_buffer_offset = base_offset + read_buffer_size;
-    const static_memory_offset = base_offset + read_buffer_size + write_buffer_size;
-    const extra_alloc_size = read_buffer_size + write_buffer_size + static_memory_size;
-    // const alloc_size = alignment.forward(@sizeOf(Connection) + extra_alloc_size);
-
-    fn init(self: *Connection, allocator: Allocator, io: Io, stream: net.Stream) !void {
-        // const timeout_val: std.posix.timeval = .{ .sec = 5, .usec = 0 };
-        // try std.posix.setsockopt(
-        //     stream.socket.handle,
-        //     std.posix.SOL.SOCKET,
-        //     std.posix.SO.RCVTIMEO,
-        //     @ptrCast(@alignCast(&timeout_val)),
-        // );
-
-        // try std.posix.setsockopt(
-        //     stream.socket.handle,
-        //     std.posix.SOL.SOCKET,
-        //     std.posix.SO.SNDTIMEO,
-        //     @ptrCast(@alignCast(&timeout_val)),
-        // );
-
-        // const buffer = try allocator.alignedAlloc(u8, alignment, alloc_size);
-        // errdefer allocator.free(buffer);
-
-        self.* = .{
-            .io = io,
-            .allocator = allocator,
-            .reader = undefined,
-            .writer = undefined,
-            .server = undefined,
-            .fba = undefined,
-            .concurrent_allocator = undefined,
-        };
-
-        self.reader = stream.reader(io, self.buffer[base_offset..write_buffer_offset]);
-        self.writer = stream.writer(io, self.buffer[write_buffer_offset..static_memory_offset]);
-        self.server = .init(&self.reader.interface, &self.writer.interface);
-        self.fba = std.heap.FixedBufferAllocator.init(self.buffer[static_memory_offset..]);
-        self.concurrent_allocator = .{ .io = io, .child_allocator = self.fba.allocator() };
-
-        std.log.debug("connect client={f} ptr={*}", .{ stream.socket.address, self });
-    }
-
-    fn deinit(self: *Connection) void {
-        const address = self.reader.stream.socket.address;
-        defer std.log.debug("disconnect client={f} ptr={*}", .{ address, self });
-
-        self.resetRequest();
-        self.reader.stream.shutdown(self.io, .both) catch |err| switch (err) {
-            error.SocketUnconnected, error.ConnectionAborted, error.ConnectionResetByPeer => {},
-            error.Canceled => {
-                self.io.recancel();
-            },
-            else => std.log.warn("shutdown failed: {t} client={f}", .{ err, address }),
-        };
-        self.reader.stream.close(self.io);
-
-        self.* = undefined;
-    }
-
-    fn resetRequest(self: *Connection) void {
-        self.resetContext();
-
-        if (self.head) |head| {
-            self.allocator.free(head.target);
-        }
-
-        self.head = null;
-        self.uri = null;
-        self.request = null;
-    }
-
-    fn resetContext(self: *Connection) void {
-        if (self.request_context) |ctx| {
-            ctx.deinit();
-            self.request_context = null;
-        }
-    }
-
-    fn setRequest(self: *Connection, request: http.Server.Request) !void {
-        const target = try self.allocator.dupe(u8, request.head.target);
-        errdefer self.allocator.free(target);
-        const uri: std.Uri = try .parseAfterScheme("", target);
-
-        self.resetRequest();
-
-        self.uri = uri;
-        self.head = request.head;
-        self.head.?.target = target;
-        self.request = request;
-    }
-};
-
-const Connections = struct {
-    io: Io,
-    allocator: Allocator,
-    epollfd: std.posix.fd_t,
-
-    mutex: Io.Mutex = .init,
-    ready_list: SinglyLinkedList = .{},
-    ready_event: Io.Event = .unset,
-    poll_list: SinglyLinkedList = .{},
-    poll_event: Io.Event = .unset,
-    poll_started: bool = false,
-    poll_fut: ?Io.Future(void) = null,
-
-    const Self = @This();
-
-    fn init(allocator: Allocator, io: Io) !Self {
-        var self: Self = .{
-            .allocator = allocator,
-            .io = io,
-            .epollfd = undefined,
-        };
-
-        self.epollfd = try std.posix.epoll_create1(0);
-        errdefer std.posix.close(self.epollfd);
-
-        // self.cancelfds = try std.posix.pipe2(.{});
-        // errdefer for (self.cancelfds) |fd| std.posix.close(fd);
-
-        // var ev: std.posix.system.epoll_event = .{
-        //     .events = 0,
-        //     .data = .{ .ptr = @intFromPtr(sentinel_connection) },
-        // };
-        // std.posix.epoll_ctl(self.epollfd, std.posix.system.EPOLL.CTL_ADD, self.cancelfds[0], &ev) catch |err| panicErr(err);
-
-        return self;
-    }
-
-    fn deinit(self: *Self) void {
-        if (@atomicLoad(bool, &self.poll_started, .seq_cst)) {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
-            self.poll_fut.?.cancel(self.io);
-        }
-        std.posix.close(self.epollfd);
-
-        while (self.poll_list.popFirst()) |node| {
-            var connection: *Connection = @fieldParentPtr("single_node", node);
-            connection.deinit();
-            self.destroy(connection);
-        }
-
-        while (self.ready_list.popFirst()) |node| {
-            var connection: *Connection = @fieldParentPtr("single_node", node);
-            connection.deinit();
-            self.destroy(connection);
-        }
-
-        self.* = undefined;
-    }
-
-    fn pollConnections(self: *Self) void {
-        var events: [1024]std.posix.system.epoll_event = undefined;
-        defer std.log.debug("connections: poll stopped", .{});
-
-        while (true) {
-            // Entering pwait with no enabled fds doesnt intr on the
-            // signal(s) for some reason?
-            if (AtomicSinglyLinkedList.head(&self.poll_list) == null) {
-                self.poll_event.wait(self.io) catch break;
-                self.poll_event.reset();
-                continue;
-            }
-
-            const res = std.posix.system.epoll_pwait(
-                self.epollfd,
-                &events,
-                events.len,
-                -1,
-                &HaltFlag.cancel_sigmask,
-            );
-            std.debug.assert(res != 0);
-
-            if (res < 0) {
-                const e: std.posix.E = @enumFromInt(res * -1);
-                switch (e) {
-                    .INTR => break,
-                    else => |err| {
-                        std.debug.panic("epoll_pwait: {t}", .{err});
-                    },
-                    // .BADF => unreachable,
-                    // .FAULT => unreachable,
-                    // .INVAL => unreachable,
-                    // else => unreachable,
-                }
-            }
-            const ready: usize = @intCast(res);
-
-            for (0..ready) |idx| {
-                var event = events[idx];
-                var connection: *Connection = @ptrFromInt(event.data.ptr);
-                std.posix.epoll_ctl(
-                    self.epollfd,
-                    lib.EPOLL.CTL_DEL,
-                    connection.reader.stream.socket.handle,
-                    null,
-                ) catch |err| panicErr(err);
-                AtomicSinglyLinkedList.remove(&self.poll_list, &connection.single_node);
-                AtomicSinglyLinkedList.prepend(&self.ready_list, &connection.single_node);
-            }
-            self.ready_event.set(self.io);
-        }
-    }
-
-    fn create(self: *Self) Allocator.Error!*Connection {
-        return self.allocator.create(Connection);
-    }
-
-    fn destroy(self: *Self, ptr: *Connection) void {
-        self.allocator.destroy(ptr);
-    }
-
-    fn next(self: *Self) Io.Cancelable!*Connection {
-        var node: ?*SinglyLinkedList.Node = AtomicSinglyLinkedList.popFirst(&self.ready_list);
-        while (node == null) {
-            try self.ready_event.wait(self.io);
-            self.ready_event.reset();
-            node = AtomicSinglyLinkedList.popFirst(&self.ready_list);
-        }
-
-        return @fieldParentPtr("single_node", node.?);
-    }
-
-    fn addPoll(self: *Self, connection: *Connection) Io.Cancelable!void {
-        if (@atomicLoad(bool, &self.poll_started, .acquire) == false) {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
-
-            if (!self.poll_started) {
-                self.poll_fut = self.io.concurrent(pollConnections, .{self}) catch |err| panicErr(err);
-                @atomicStore(bool, &self.poll_started, true, .release);
-            }
-        }
-
-        AtomicSinglyLinkedList.prepend(&self.poll_list, &connection.single_node);
-        var ev: std.posix.system.epoll_event = .{
-            .events = lib.EPOLL.IN,
-            .data = .{ .ptr = @intFromPtr(connection) },
-        };
-        std.posix.epoll_ctl(self.epollfd, lib.EPOLL.CTL_ADD, connection.reader.stream.socket.handle, &ev) catch |err| panicErr(err);
-        self.poll_event.set(self.io);
-    }
-
-    fn addReady(self: *Self, connection: *Connection) void {
-        AtomicSinglyLinkedList.prepend(&self.ready_list, &connection.single_node);
-        self.ready_event.set(self.io);
-    }
-};
-
-fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Connections) void {
-    const io, const allocator = .{ app_ctx.io, app_ctx.allocator };
+fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Connections) Io.Cancelable!void {
+    const io = app_ctx.io;
+    defer HaltFlag.event.set(io);
 
     defer std.log.debug("handleConnections finished", .{});
 
-    var futures: util.Futures(void) = .{ .allocator = allocator, .io = io };
-    defer futures.cancel();
+    var group: Io.Group = .init;
+    defer group.cancel(io);
 
     var new_fut: ?Io.Future(net.Server.AcceptError!net.Stream) = null;
     defer if (new_fut != null) {
@@ -663,10 +431,7 @@ fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Co
     var existing_fut: ?Io.Future(Io.Cancelable!*Connection) = null;
     defer if (existing_fut != null) {
         const connection: ?*Connection = existing_fut.?.cancel(io) catch null;
-        if (connection) |conn| {
-            conn.deinit();
-            connections.destroy(conn);
-        }
+        if (connection) |conn| connections.destroy(conn);
     };
 
     while (true) {
@@ -692,36 +457,27 @@ fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Co
         const res = io.select(.{
             .new = &new_fut.?,
             .existing = &existing_fut.?,
-        }) catch break;
+        }) catch |err| return err;
 
         var connection: *Connection = undefined;
         switch (res) {
             .existing => |existing_res| {
-                connection = existing_res catch break;
+                connection = existing_res catch |err| return err;
                 existing_fut = null;
 
-                futures.add(io.async(
-                    handleConnection,
-                    .{ app_ctx, connections, connection },
-                )) catch |err| panicErr(err);
+                group.async(io, handleConnection, .{ app_ctx, connections, connection });
             },
             .new => |new_res| {
-                const stream: net.Stream = new_res catch |err| {
-                    if (err != error.Canceled) {
-                        std.debug.panic("accept failed: {t}", .{err});
-                    }
-
-                    break;
+                const stream: net.Stream = new_res catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => std.debug.panic("accept failed: {t}", .{err}),
                 };
                 new_fut = null;
 
-                connection = connections.create() catch |err| panicErr(err);
-                connection.init(allocator, io, stream) catch |err| panicErr(err);
-                // connection = Connection.init(allocator, io, stream) catch |err| panicErr(err);
-                connections.addPoll(connection) catch {
-                    connection.deinit();
+                connection = connections.create(stream) catch |err| panicErr(err);
+                connections.addPoll(connection) catch |err| {
                     connections.destroy(connection);
-                    break;
+                    return err;
                 };
             },
         }
@@ -732,19 +488,9 @@ fn ignore(func: anytype, args: anytype) void {
     _ = @call(.auto, func, args);
 }
 
-fn handleConnection(app_ctx: *AppContext, connections: *Connections, connection: *Connection) void {
-    // _ = conn_queue;
-    // _ = return_queue;
-    // _ = group;
-
+fn handleConnection(app_ctx: *AppContext, connections: *Connections, connection: *Connection) Io.Cancelable!void {
     var destroy_connection = false;
-    var connection_closed = false;
-    var recancel = false;
-    // defer if (recancel) app_ctx.io.recancel();
-    defer if (destroy_connection) {
-        connection.deinit();
-        connections.destroy(connection);
-    };
+    defer if (destroy_connection) connections.destroy(connection);
 
     handleConnectionFallible(
         app_ctx,
@@ -754,16 +500,17 @@ fn handleConnection(app_ctx: *AppContext, connections: *Connections, connection:
         destroy_connection = true;
 
         switch (err) {
-            error.HttpConnectionClosing => {
-                connection_closed = true;
-            },
-            error.Canceled => {},
+            error.HttpConnectionClosing => {},
+            error.Canceled => return error.Canceled,
             else => {
-                if (connection.writer.err) |write_err| if (write_err == error.Canceled) {
-                    recancel = true;
+                if (connection.reader.err) |read_err| switch (read_err) {
+                    error.Canceled => return error.Canceled,
+                    else => {},
                 };
-                if (connection.reader.err) |read_err| if (read_err == error.Canceled) {
-                    recancel = true;
+
+                if (connection.writer.err) |write_err| switch (write_err) {
+                    error.Canceled => return error.Canceled,
+                    else => {},
                 };
 
                 const format = "{t} version={s} method={s} target={s} client={f} io_error={?}";
@@ -808,7 +555,7 @@ const StreamRequestContext = struct {
         self.allocator.destroy(self);
     }
 
-    fn fromContext(allocator: Allocator, ctx: ?RequestContext) !*StreamRequestContext {
+    fn fromContext(allocator: Allocator, ctx: ?Connection.RequestContext) !*StreamRequestContext {
         if (ctx) |context| {
             return @ptrCast(@alignCast(context.ptr));
         }
@@ -818,7 +565,7 @@ const StreamRequestContext = struct {
         return context;
     }
 
-    fn toContext(self: *StreamRequestContext) RequestContext {
+    fn toContext(self: *StreamRequestContext) Connection.RequestContext {
         return .{
             .ptr = self,
             .vtable = &.{ .deinit = deinit },

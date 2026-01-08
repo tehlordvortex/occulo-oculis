@@ -258,7 +258,7 @@ pub fn releaseBuffers(self: *Self) void {
     rq_buffers.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
     rq_buffers.count = 0;
     rq_buffers.memory = c.V4L2_MEMORY_MMAP;
-    self.xioctl(c.VIDIOC_REQBUFS, &rq_buffers) catch @panic("failed to release buffers");
+    self.xioctl(c.VIDIOC_REQBUFS, &rq_buffers) catch @panic("v4l2: failed to release buffers");
 }
 
 pub fn startStreaming(self: *Self) !void {
@@ -340,15 +340,15 @@ const IoctlError = error{IoctlFailed};
 
 fn xioctl(self: *Self, request: u32, arg: *anyopaque) IoctlError!void {
     while (true) {
-        // Did you know GNU libc and musl libc define ioctl differently, and
+        // WRONG! Did you know GNU libc and musl libc define ioctl differently, and
         // V4L2 ioctl requests don't fit within the `int` type musl expects?
-        // Fun!
-        // Need to use the syscall here.
-        switch (posix.errno(linux.ioctl(self.file.handle, request, @intFromPtr(arg)))) {
+        // Need to use the syscall here. !GNORW
+        // syscall errno mechanism != libc errno mechanism, whowouldathunk
+        switch (std.c.errno(c.ioctl(self.file.handle, @bitCast(request), @intFromPtr(arg)))) {
             .SUCCESS => return,
             .INTR => continue,
             .AGAIN => continue,
-            else => |e| return util.unexpectedErrno(log_scope, e) catch |err| switch (err) {
+            else => |e| return util.unexpectedErrno(.debug, log_scope, e) catch |err| switch (err) {
                 error.Unexpected => return error.IoctlFailed,
             },
         }

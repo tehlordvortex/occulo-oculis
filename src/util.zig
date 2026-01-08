@@ -6,19 +6,27 @@ const DoublyLinkedList = std.DoublyLinkedList;
 
 const Logging = @import("Logging.zig");
 
-pub fn unexpectedErrno(comptime scope: @EnumLiteral(), err: std.posix.E) Io.UnexpectedError!void {
-    std.log.scoped(scope).err("unexpected errno: {}", .{err});
+pub fn unexpectedErrno(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    err: std.posix.E,
+) Io.UnexpectedError!void {
+    const logFn = @field(std.log.scoped(scope), @tagName(level));
+    logFn("unexpected errno: {}", .{err});
 
-    var log_writer: Logging.ScopedWriter(.err, scope) = .init(.{});
+    var log_writer: Logging.ScopedWriter(level, scope) = .init(.{});
     defer log_writer.finish();
 
     const t: Io.Terminal = .{ .writer = &log_writer.interface, .mode = std.log.terminalMode() };
     std.debug.writeCurrentStackTrace(.{}, t) catch log_writer.clear();
+    if (log_writer.allocating_writer.writer.buffer.len != 0)
+        log_writer.interface.writeAll("\n") catch log_writer.clear();
 
     return error.Unexpected;
 }
 
 pub fn panicErr(err: anyerror) noreturn {
+    std.log.err("panic: {}", .{err});
     @panic(@errorName(err));
 }
 
@@ -33,6 +41,11 @@ pub fn lastNonNull(mem: []const u8) usize {
     }
 
     return idx;
+}
+
+pub fn environMapContainsUnempty(map: std.process.Environ.Map, key: []const u8) bool {
+    var value = map.get(key) orelse return false;
+    return value.len != 0;
 }
 
 pub fn Futures(Result: type) type {
@@ -146,8 +159,8 @@ pub const HaltFlag = struct {
     pub var event: std.Io.Event = .unset;
     pub var cancel_sigmask: std.posix.sigset_t = undefined;
 
-    pub fn init(io_: std.Io) void {
-        io = io_;
+    pub fn init(process_init: std.process.Init) void {
+        io = process_init.io;
 
         action.mask = std.posix.sigemptyset();
         std.posix.sigaction(.INT, &action, &old_int_action);

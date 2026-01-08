@@ -8,6 +8,9 @@ const DoublyLinkedList = std.DoublyLinkedList;
 const util = @import("util.zig");
 const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 
+// Stores the environ_map which must outlive the whole process
+// Cleaned up by the OS ;)
+// var arena: std.heap.ArenaAllocator = undefined;
 var allocator: Allocator = undefined;
 var io: Io = undefined;
 var file: Io.File = undefined;
@@ -15,22 +18,26 @@ var writer: Io.File.Writer = undefined;
 var mutex: Io.Mutex = .init;
 var cond: Io.Condition = .init;
 var mode: Io.Terminal.Mode = .no_color;
+var environ_map: std.process.Environ.Map = undefined;
 
 pub fn ScopedWriter(comptime level: std.log.Level, comptime scope: @EnumLiteral()) type {
-    return Writer(level, scope, std.options.logFn);
+    return Writer(.{ .level = level, .scope = scope });
 }
 pub fn DefaultWriter(comptime level: std.log.Level) type {
-    return ScopedWriter(level, .default);
+    return Writer(.{ .level = level });
 }
+
+pub const WriterConfig = struct {
+    level: std.log.Level,
+    scope: @EnumLiteral() = .default,
+    logFn: @TypeOf(std.options.logFn) = std.options.logFn,
+    logEnabledFn: @TypeOf(std.log.logEnabled) = std.log.logEnabled,
+};
 
 /// Fowards written data to the logger, line by line.
 /// Buffers data until a newline is encountered.
 /// `flush` on the interface is a no-op and is not necessary.
-pub fn Writer(
-    comptime level: std.log.Level,
-    comptime scope: @EnumLiteral(),
-    comptime logFunc: @TypeOf(std.options.logFn),
-) type {
+pub fn Writer(comptime config: WriterConfig) type {
     return struct {
         allocating_writer: std.Io.Writer.Allocating,
         interface: Io.Writer = .{
@@ -50,16 +57,17 @@ pub fn Writer(
             };
         }
 
-        /// Asserts that all data has been forwarded to the logFunc, or
+        /// Asserts that all data has been forwarded to the logFn, or
         /// cleared manually
         pub fn finish(self: *@This()) void {
             assert(self.allocating_writer.writer.buffer.len == 0); // Left-over data in the buffer not terminated by a newline
+
             self.allocating_writer.deinit();
             self.* = undefined;
         }
 
         /// Frees the memory used by the allocating_writer.
-        /// Discards any data that hasn't been forwarded to the logFunc
+        /// Discards any data that hasn't been forwarded to the logFn
         pub fn clear(self: *@This()) void {
             if (self.allocating_writer.writer.buffer.len == 0) return;
 
@@ -73,6 +81,9 @@ pub fn Writer(
         }
 
         fn drain(ptr: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const count_splat = Io.Writer.countSplat(data, splat);
+            if (!config.logEnabledFn(config.level, config.scope)) return count_splat;
+
             var w: *@This() = @alignCast(@fieldParentPtr("interface", ptr));
 
             // constCast here because no-one else is expected to concurrently acccess
@@ -80,13 +91,12 @@ pub fn Writer(
             // and i dont wanna alloc more memory /shrug
             try w.allocating_writer.writer.writeSplatAll(@constCast(data), splat);
             const bytes_written = w.allocating_writer.written();
-            const count_splat = Io.Writer.countSplat(data, splat);
 
             const last_newline = std.mem.findLast(u8, bytes_written, "\n") orelse return count_splat;
             const lines = bytes_written[0..last_newline];
             var it = std.mem.splitScalar(u8, lines, '\n');
             while (it.next()) |line| {
-                logFunc(level, scope, "{s}", .{line});
+                config.logFn(config.level, config.scope, "{s}", .{line});
             }
 
             const remaining = bytes_written[last_newline..];
@@ -123,22 +133,21 @@ var worker_future: Io.Future(void) = undefined;
 
 const PendingWrite = struct {
     ts: Io.Timestamp,
+    tid: std.Thread.Id,
     alloc_len: usize,
-    node: DoublyLinkedList.Node = .{},
+    message: []const u8,
     write: *const fn (pw: *const PendingWrite) void,
+    node: DoublyLinkedList.Node = .{},
 
     const alignment: std.mem.Alignment = .of(PendingWrite);
 
     fn do(self: *PendingWrite) void {
         self.write(self);
 
-        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
-        allocator.free(base[0..self.alloc_len]);
-    }
-
-    fn message(self: *const PendingWrite) []const u8 {
-        const base: [*]const u8 = @ptrCast(self);
-        return (base + @sizeOf(PendingWrite))[0 .. self.alloc_len - @sizeOf(PendingWrite)];
+        if (self.alloc_len > 0) {
+            const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
+            allocator.free(base[0..self.alloc_len]);
+        }
     }
 };
 
@@ -148,29 +157,43 @@ pub fn logFn(
     comptime format: []const u8,
     args: anytype,
 ) void {
+    const tid = std.Thread.getCurrentId();
     const now = Io.Clock.now(.real, io) catch unreachable; // duh (not really but essentially)
-    if (std.process.hasNonEmptyEnvVarConstant("LOG_SYNC") or worker_running.load(.acquire) == false) {
+    if (worker_running.load(.acquire) == false or util.environMapContainsUnempty(environ_map, "LOG_SYNC")) {
+        const prev_cancel_prot = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel_prot);
+
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
 
-        return logWithFormat(now, level, scope, format, args) catch
+        return logWithFormat(now, tid, level, scope, format, args) catch
             std.log.defaultLog(level, scope, format, args);
     }
 
-    const WriteCallback = struct {
-        fn write(pw: *const PendingWrite) void {
-            return logPreformatted(pw.ts, level, scope, pw.message()) catch
-                std.log.defaultLog(level, scope, "[{}] {s}", .{ pw.ts.toMilliseconds(), pw.message() });
-        }
-    };
+    var log_buffer: [4096]u8 = undefined;
+    var printed = std.fmt.bufPrint(&log_buffer, format, args) catch {
+        const prev_cancel_prot = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel_prot);
 
-    var log_buf: [32 * 1024]u8 = undefined;
-    var printed = std.fmt.bufPrint(&log_buf, format, args) catch {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
 
-        return logWithFormat(now, level, scope, format, args) catch
+        return logWithFormat(now, tid, level, scope, format, args) catch
             std.log.defaultLog(level, scope, format, args);
+    };
+
+    const WriteCallback = struct {
+        fn write(pw: *const PendingWrite) void {
+            const prev_cancel_prot = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(prev_cancel_prot);
+
+            return logPreformatted(pw.ts, pw.tid, level, scope, pw.message) catch
+                std.log.defaultLog(level, scope, "[{}:{}] {s}", .{
+                    pw.tid,
+                    pw.ts.toMilliseconds(),
+                    pw.message,
+                });
+        }
     };
 
     const alloc_len = @sizeOf(PendingWrite) + printed.len;
@@ -178,8 +201,14 @@ pub fn logFn(
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
 
-        return logPreformatted(now, level, scope, printed) catch
-            std.log.defaultLog(level, scope, "[{}] {s}", .{ now.toMilliseconds(), printed });
+        var pw: PendingWrite = .{
+            .ts = now,
+            .tid = tid,
+            .alloc_len = 0,
+            .message = printed,
+            .write = &WriteCallback.write,
+        };
+        return pw.do();
     };
     errdefer allocator.free(bytes);
 
@@ -189,7 +218,9 @@ pub fn logFn(
     const pw: *PendingWrite = @ptrCast(@alignCast(bytes.ptr));
     pw.* = .{
         .ts = now,
+        .tid = tid,
         .alloc_len = alloc_len,
+        .message = message,
         .write = &WriteCallback.write,
     };
 
@@ -201,7 +232,13 @@ pub fn logFn(
     cond.signal(io);
 }
 
-fn logPreformatted(now: Io.Timestamp, comptime level: std.log.Level, comptime scope: @EnumLiteral(), str: []const u8) Io.Writer.Error!void {
+fn logPreformatted(
+    now: Io.Timestamp,
+    tid: std.Thread.Id,
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    message: []const u8,
+) Io.Writer.Error!void {
     const prev_cancel_prot = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev_cancel_prot);
 
@@ -223,14 +260,15 @@ fn logPreformatted(now: Io.Timestamp, comptime level: std.log.Level, comptime sc
     t.setColor(.dim) catch {};
     t.setColor(.bold) catch {};
     if (scope != .default) try t.writer.print("({t})", .{scope});
-    try t.writer.print(": [{}] ", .{now.toMilliseconds()});
+    try t.writer.print(": [{}:{}] ", .{ tid, now.toMilliseconds() });
     t.setColor(.reset) catch {};
 
-    try t.writer.print("{s}\n", .{str});
+    try t.writer.print("{s}\n", .{message});
 }
 
 fn logWithFormat(
     now: Io.Timestamp,
+    tid: std.Thread.Id,
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
     comptime format: []const u8,
@@ -257,7 +295,7 @@ fn logWithFormat(
     t.setColor(.dim) catch {};
     t.setColor(.bold) catch {};
     if (scope != .default) try t.writer.print("({t})", .{scope});
-    try t.writer.print(": [{}] ", .{now.toMilliseconds()});
+    try t.writer.print(": [{}:{}] ", .{ tid, now.toMilliseconds() });
     t.setColor(.reset) catch {};
 
     try t.writer.print(format ++ "\n", args);
@@ -273,29 +311,22 @@ pub const LogFile = union(enum) {
 };
 
 /// NOT threadsafe. allocator must be threadsafe, as it is used by default for Writer instances
-pub fn init(allocator_: Allocator, io_: Io, log_file: LogFile) !void {
-    io = io_;
-    allocator = allocator_;
+pub fn init(process_init: std.process.Init, log_file: LogFile) !void {
+    io = process_init.io;
+    allocator = process_init.gpa;
+    // arena = .init(allocator);
+    environ_map = try process_init.environ_map.clone(process_init.arena.allocator());
+
     var chosen_log_file = log_file;
+    if (environ_map.get("LOG_FILE")) |log_file_path| {
+        chosen_log_file = .{ .path = log_file_path };
+    }
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&path_buf);
-    const log_file_env: ?[]u8 = std.process.getEnvVarOwned(fba.allocator(), "LOG_FILE") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-
-    file = file: {
-        if (log_file_env) |path| {
-            chosen_log_file = .{ .path = path };
-        }
-
-        switch (chosen_log_file) {
-            .path => |path| break :file try std.Io.Dir.createFileAbsolute(io, path, .{
-                .truncate = false,
-            }),
-            .existing_file => |existing_file| break :file existing_file,
-        }
+    file = switch (chosen_log_file) {
+        .path => |path| try std.Io.Dir.createFileAbsolute(io, path, .{
+            .truncate = false,
+        }),
+        .existing_file => |existing_file| existing_file,
     };
     errdefer switch (chosen_log_file) {
         .existing_file => {},
@@ -305,8 +336,8 @@ pub fn init(allocator_: Allocator, io_: Io, log_file: LogFile) !void {
     mode = try .detect(
         io,
         file,
-        std.process.hasNonEmptyEnvVarConstant("NO_COLOR"),
-        std.process.hasNonEmptyEnvVarConstant("CLICOLOR_FORCE"),
+        util.environMapContainsUnempty(environ_map, "NO_COLOR"),
+        util.environMapContainsUnempty(environ_map, "CLICOLOR_FORCE"),
     );
 
     const length = file.length(io) catch |err| switch (err) {
@@ -323,6 +354,7 @@ pub fn init(allocator_: Allocator, io_: Io, log_file: LogFile) !void {
         try writer.seekTo(length);
 
     worker_future = try io.concurrent(worker, .{});
+    worker_running.store(true, .release);
 }
 
 /// NOT threadsafe.
@@ -336,7 +368,6 @@ pub fn deinit() void {
 }
 
 fn worker() void {
-    worker_running.store(true, .release);
     defer worker_running.store(false, .release);
 
     mutex.lock(io) catch return;
@@ -378,7 +409,10 @@ test Writer {
         }
     };
 
-    var log_writer: Writer(.info, .default, TestLogger.testLogFn) = .init(.{});
+    var log_writer: Writer(.{
+        .level = .info,
+        .logFn = TestLogger.testLogFn,
+    }) = .init(.{});
     defer log_writer.finish();
 
     try log_writer.interface.writeAll("line broken over ");

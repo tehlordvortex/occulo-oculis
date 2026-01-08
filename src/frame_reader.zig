@@ -18,7 +18,10 @@ const Logging = @import("Logging.zig");
 const Term = @import("Term.zig");
 
 test {
-    std.testing.refAllDecls(@This());
+    _ = lib;
+    _ = util;
+    _ = Logging;
+    _ = Term;
 }
 
 var threaded: Threaded = .init_single_threaded;
@@ -29,57 +32,62 @@ pub const std_options: std.Options = .{
 pub const std_options_debug_threaded_io = &threaded;
 pub const std_options_debug_io = threaded.io();
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     var gpa: std.heap.GeneralPurposeAllocator(.{}) = .init;
     gpa.backing_allocator = std.heap.c_allocator;
     defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
-    threaded = .init(allocator, .{});
+    threaded = .init(allocator, .{
+        .environ = init.environ,
+    });
     defer threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
 
-    try Logging.init(allocator, io, .{ .path = "frame_reader.log" });
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+
+    var environ_map = try init.environ.createMap(arena.allocator());
+    const full_init: std.process.Init = .{
+        .gpa = allocator,
+        .io = io,
+        .arena = &arena,
+        .minimal = init,
+        .environ_map = &environ_map,
+        .preopens = try .init(arena.allocator()),
+    };
+
+    try Logging.init(full_init, .{ .path = "frame_reader.log" });
+
     defer Logging.deinit();
 
-    HaltFlag.init(io);
+    HaltFlag.init(full_init);
     defer HaltFlag.deinit();
 
-    Term.Size.init(io);
-    defer Term.Size.deinit();
+    try Term.init(full_init);
+    defer Term.deinit();
 
-    var future = try io.concurrent(juicyMain, .{ allocator, io });
+    var future = try io.concurrent(juicyMain, .{full_init});
     HaltFlag.event.waitUncancelable(io);
     try future.cancel(io);
 }
 
-fn juicyMain(allocator: Allocator, io: Io) !void {
+fn juicyMain(init: std.process.Init) !void {
+    const allocator, const io = .{ init.gpa, init.io };
     defer HaltFlag.event.set(io);
 
-    const tessdata_prefix = std.process.getEnvVarOwned(allocator, "TESSDATA_PREFIX") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return error.MissingTessdataPrefix,
-        else => return err,
-    };
-    defer allocator.free(tessdata_prefix);
-
-    const tessdata_prefix_z = try allocator.dupeZ(u8, tessdata_prefix);
-    defer allocator.free(tessdata_prefix_z);
-
-    const exporter_url = std.process.getEnvVarOwned(allocator, "EXPORTER_URL") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return error.MissingExporterUrl,
-        else => return err,
-    };
-    defer allocator.free(exporter_url);
+    const tessdata_prefix = init.environ_map.get("TESSDATA_PREFIX") orelse return error.MissingTessdataPrefix;
+    const tessdata_prefix_z = try init.arena.allocator().dupeZ(u8, tessdata_prefix);
+    const exporter_url = init.environ_map.get("EXPORTER_URL") orelse return error.MissingExporterUrl;
 
     var tesseract = try lib.tesseract.init(tessdata_prefix_z);
     defer tesseract.deinit();
 
-    var proxy_arena = std.heap.ArenaAllocator.init(allocator);
-    defer proxy_arena.deinit();
     var client: http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
-    try client.initDefaultProxies(proxy_arena.allocator());
+
+    try client.initDefaultProxies(init.arena.allocator(), init.environ_map);
 
     var future = io.async(
         runClient,
@@ -144,7 +152,7 @@ fn runClient(
         stdout.interface.flush() catch unreachable;
     }
 
-    const image_id = Term.KittyImage.nextId();
+    const image_id = Term.KittyImage.nextId(io);
     try Term.clear(&stdout.interface);
 
     while (true) {

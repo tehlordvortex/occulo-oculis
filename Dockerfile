@@ -1,4 +1,4 @@
-ARG ZIG_IMAGE=docker.io/vrtxdotsh/zig-fork:fork-master
+ARG ZIG_IMAGE=docker.io/vrtxdotsh/zig:master
 FROM --platform=${BUILDPLATFORM} ${ZIG_IMAGE} AS zig
 
 FROM scratch AS tessdata

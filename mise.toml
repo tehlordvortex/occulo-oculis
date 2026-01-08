@@ -8,10 +8,10 @@ zig = "master"
 [env]
 _.path = ["vendor/zig/bin"]
 _.file = [".env", ".env.local"]
-BUILDX_PLATFORMS="linux/amd64,linux/arm64"
-REPO="oci.sphns.run/lab/occulo-oculis"
-TAG="zig-Debug"
-PORT="4069"
+BUILDX_PLATFORMS = "linux/amd64,linux/arm64"
+REPO = "oci.sphns.run/lab/occulo-oculis"
+TAG = "zig-Debug"
+PORT = "4069"
 TESSDATA_PREFIX = "{{ config_root }}/vendor/tessdata"
 
 [tasks.'docker:export:zig']
@@ -45,7 +45,7 @@ run = "docker push $REPO/frame_reader:$TAG"
 [tasks.'docker:run:frame_exporter']
 dir = "{{ config_root }}"
 depends = "docker:build:frame_exporter"
-run = "docker run --rm -it -e CAMERA -e LOG_REQUESTS -e WIDTH -e HEIGHT --device $CAMERA -p $PORT:3000 --ulimit core=-1  -v ./tmp/frame_exporter:/app/data $REPO/frame_exporter:$TAG"
+run = "docker run --rm -it -e LOG_REQUESTS -e CAMERA -e WIDTH -e HEIGHT -e $MIC -e $MIC_CTRL --device $CAMERA --device $MIC --device $MIC_CTRL -p $PORT:3000 --ulimit core=-1  -v ./tmp/frame_exporter:/app/data $REPO/frame_exporter:$TAG"
 
 [tasks.'docker:run:frame_reader']
 dir = "{{ config_root }}"

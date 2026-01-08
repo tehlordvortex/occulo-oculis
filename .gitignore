@@ -6,3 +6,4 @@ zig-out
 /vendor/zig
 /vendor/tessdata
 *.log
+/src/lib/c.zig

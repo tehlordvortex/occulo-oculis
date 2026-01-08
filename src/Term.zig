@@ -7,6 +7,8 @@ const log_scope = .term;
 const log = std.log.scoped(log_scope);
 const util = @import("util.zig");
 
+var environ_map: std.process.Environ.Map = undefined;
+
 pub const Size = struct {
     var io: Io = undefined;
     var action: posix.Sigaction = .{
@@ -24,8 +26,8 @@ pub const Size = struct {
         height_px: u16,
     };
 
-    pub fn init(io_: Io) void {
-        io = io_;
+    pub fn init(process_init: std.process.Init) void {
+        io = process_init.io;
         action.mask = posix.sigemptyset();
         posix.sigaction(.WINCH, &action, null);
         query();
@@ -56,7 +58,7 @@ pub const Size = struct {
                 .SUCCESS => break,
                 .INTR => unreachable, // TODO: can this even happen? do i need to block cancel around all syscalls?
                 .AGAIN => continue,
-                else => |e| util.unexpectedErrno(log_scope, e) catch unreachable,
+                else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
             }
         }
 
@@ -75,18 +77,13 @@ pub const Size = struct {
     }
 };
 
-pub fn init() void {
-    // prng = std.Random.DefaultPrng.init(seed: {
-    //     var buffer: [4]u8 = undefined;
-    //     std.posix.getrandom(&buffer) catch |err| util.panicErr(err);
-    //     break :seed std.mem.bytesToValue(u64, &buffer);
-    // });
-    // rand = prng.random();
+pub fn init(process_init: std.process.Init) !void {
+    environ_map = try process_init.environ_map.clone(process_init.arena.allocator());
+    Size.init(process_init);
 }
 
 pub fn deinit() void {
-    // prng = undefined;
-    // rand = undefined;
+    Size.deinit();
 }
 
 /// Clear screen + scrollback.
@@ -136,10 +133,10 @@ pub const KittyImage = struct {
     //     cols: ?u16 = null,
     // };
 
-    pub fn nextId() Id {
+    pub fn nextId(io: Io) Id {
         var prng = std.Random.DefaultPrng.init(seed: {
             var seed: u64 = undefined;
-            std.posix.getrandom(std.mem.asBytes(&seed)) catch |err| util.panicErr(err);
+            io.random(std.mem.asBytes(&seed));
             break :seed seed;
         });
         var rand = prng.random();
@@ -169,27 +166,20 @@ const name_prefix = "occulo-occulis-term-write";
 pub fn printKittyImage(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     var new_options = options;
     if (new_options.use_tmux_passthrough == null)
-        new_options.use_tmux_passthrough = std.process.hasNonEmptyEnvVarConstant("TMUX");
+        new_options.use_tmux_passthrough = util.environMapContainsUnempty(environ_map, "TMUX");
     if (new_options.use_tmux_passthrough.?)
         new_options.esc_char = "\x1b\x1b";
 
     return switch (new_options.transmit_mode) {
         .detect => {
             const transmit_mode: PrintOptions.TransmitMode = transmit_mode: {
-                var stack = std.heap.stackFallback(256, Allocator.failing);
-                const fba = stack.get();
-                const env_var = std.process.getEnvVarOwned(fba, "KITTY_TRANSMIT_MODE") catch |err| switch (err) {
-                    error.OutOfMemory, error.EnvironmentVariableNotFound => {
-                        break :transmit_mode .default;
-                    },
-                    error.InvalidWtf8 => unreachable, // windows? lolnothx
+                if (environ_map.get("KITTY_TRANSMIT_MODE")) |env_var| {
+                    if (std.ascii.eqlIgnoreCase(env_var, "direct")) break :transmit_mode .direct;
+                    if (std.ascii.eqlIgnoreCase(env_var, "shared_memory")) break :transmit_mode .shared_memory;
 
-                };
+                    log.debug("ignoring unrecognized KITTY_TRANSMIT_MODE={s}", .{env_var});
+                }
 
-                if (std.ascii.eqlIgnoreCase(env_var, "direct")) break :transmit_mode .direct;
-                if (std.ascii.eqlIgnoreCase(env_var, "shared_memory")) break :transmit_mode .shared_memory;
-
-                log.debug("ignoring unrecognized KITTY_TRANSMIT_MODE={s}", .{env_var});
                 break :transmit_mode .default;
             };
             new_options.transmit_mode = transmit_mode;
@@ -274,17 +264,17 @@ fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     );
     switch (posix.errno(fd)) {
         .SUCCESS => {},
-        else => |e| util.unexpectedErrno(log_scope, e) catch unreachable,
+        else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
     }
     errdefer switch (posix.errno(posix.system.shm_unlink(name))) {
         .SUCCESS, .NOENT => {},
-        else => |e| util.unexpectedErrno(log_scope, e) catch unreachable,
+        else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
     };
     defer posix.close(fd);
 
     switch (posix.errno(posix.system.ftruncate(fd, @intCast(image.buffer.len)))) {
         .SUCCESS => {},
-        else => |e| util.unexpectedErrno(log_scope, e) catch unreachable,
+        else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
     }
 
     const mmap_buffer = try posix.mmap(
