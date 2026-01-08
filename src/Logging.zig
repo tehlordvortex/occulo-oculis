@@ -6,11 +6,7 @@ const SinglyLinkedList = std.SinglyLinkedList;
 const DoublyLinkedList = std.DoublyLinkedList;
 
 const util = @import("util.zig");
-const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 
-// Stores the environ_map which must outlive the whole process
-// Cleaned up by the OS ;)
-// var arena: std.heap.ArenaAllocator = undefined;
 var allocator: Allocator = undefined;
 var io: Io = undefined;
 var file: Io.File = undefined;
@@ -59,7 +55,7 @@ pub fn Writer(comptime config: WriterConfig) type {
 
         /// Asserts that all data has been forwarded to the logFn, or
         /// cleared manually
-        pub fn finish(self: *@This()) void {
+        pub fn deinit(self: *@This()) void {
             assert(self.allocating_writer.writer.buffer.len == 0); // Left-over data in the buffer not terminated by a newline
 
             self.allocating_writer.deinit();
@@ -78,6 +74,14 @@ pub fn Writer(comptime config: WriterConfig) type {
             );
             self.allocating_writer.writer.buffer = &.{};
             self.allocating_writer.writer.end = 0;
+        }
+
+        /// Sends any remaining data to the logFn, then frees the memory
+        /// used by the allocating_writer
+        pub fn end(self: *@This()) Io.Writer.Error!void {
+            if (self.allocating_writer.writer.buffer.len != 0) {
+                try self.interface.writeAll("\n");
+            }
         }
 
         fn drain(ptr: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
@@ -314,7 +318,6 @@ pub const LogFile = union(enum) {
 pub fn init(process_init: std.process.Init, log_file: LogFile) !void {
     io = process_init.io;
     allocator = process_init.gpa;
-    // arena = .init(allocator);
     environ_map = try process_init.environ_map.clone(process_init.arena.allocator());
 
     var chosen_log_file = log_file;
@@ -413,7 +416,7 @@ test Writer {
         .level = .info,
         .logFn = TestLogger.testLogFn,
     }) = .init(.{});
-    defer log_writer.finish();
+    defer log_writer.deinit();
 
     try log_writer.interface.writeAll("line broken over ");
     try log_writer.interface.writeAll("multiple writes");

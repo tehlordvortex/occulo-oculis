@@ -15,7 +15,6 @@ const turbojpeg = lib.turbojpeg;
 
 const util = @import("util.zig");
 const HaltFlag = util.HaltFlag;
-const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 const panicErr = util.panicErr;
 
 const Logging = @import("Logging.zig");
@@ -295,6 +294,8 @@ const SharedFrame = struct {
     jpeg_buffer: ?turbojpeg.Buffer = null,
 
     fn deinit(self: *SharedFrame) void {
+        self.mutex.lockUncancelable(self.io);
+
         if (self.jpeg_buffer) |buffer| {
             buffer.deinit();
         }
@@ -304,7 +305,10 @@ const SharedFrame = struct {
     }
 
     fn onChange(self: *SharedFrame, callback: *util.Callback) void {
-        AtomicSinglyLinkedList.prepend(&self.pending_callbacks, &callback.node);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        self.pending_callbacks.prepend(&callback.node);
     }
 
     fn notify(self: *SharedFrame) void {
@@ -320,7 +324,7 @@ const SharedFrame = struct {
 
             var group: Io.Group = .init;
 
-            while (AtomicSinglyLinkedList.popFirst(&self.pending_callbacks)) |node| {
+            while (self.pending_callbacks.popFirst()) |node| {
                 deinit_list.prepend(node);
 
                 const callback: *util.Callback = @fieldParentPtr("node", node);
@@ -407,8 +411,9 @@ fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) Io.Cancelable
                 jpeg_buffer = j_buffer;
                 last_frame.jpeg_buffer = null;
             }
+
+            last_frame.notify();
         }
-        last_frame.notify();
         std.log.debug("last_frame.notify frame.len={}", .{jpeg_frame.len});
     }
 }

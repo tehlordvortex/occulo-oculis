@@ -14,7 +14,6 @@ const turbojpeg = lib.turbojpeg;
 
 const util = @import("util.zig");
 const HaltFlag = util.HaltFlag;
-const AtomicSinglyLinkedList = util.AtomicSinglyLinkedList;
 const panicErr = util.panicErr;
 
 const log_scope = .connections;
@@ -185,11 +184,9 @@ pub fn init(allocator: Allocator, io: Io) !Self {
 
 pub fn deinit(self: *Self) void {
     if (@atomicLoad(bool, &self.poll_started, .seq_cst)) {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
         self.poll_fut.?.cancel(self.io);
     }
+
     switch (std.c.errno(std.c.close(self.epollfd))) {
         .SUCCESS => {},
         else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
@@ -215,10 +212,14 @@ pub fn pollConnections(self: *Self) void {
     while (true) {
         // Entering pwait with no enabled fds doesnt intr on the
         // signal(s) for some reason?
-        if (AtomicSinglyLinkedList.head(&self.poll_list) == null) {
-            self.poll_event.wait(self.io) catch break;
-            self.poll_event.reset();
-            continue;
+        {
+            self.mutex.lock(self.io) catch break;
+            defer self.mutex.unlock(self.io);
+
+            if (self.poll_list.first == null) {
+                self.cond.wait(self.io, &self.mutex) catch break;
+                continue;
+            }
         }
 
         const res = std.c.epoll_pwait(
@@ -235,24 +236,29 @@ pub fn pollConnections(self: *Self) void {
         }
         const ready: usize = @intCast(res);
 
-        for (0..ready) |idx| {
-            var event = events[idx];
-            var connection: *Connection = @ptrFromInt(event.data.ptr);
+        {
+            self.mutex.lock(self.io) catch break;
+            defer self.mutex.unlock(self.io);
 
-            switch (std.c.errno(std.c.epoll_ctl(
-                self.epollfd,
-                linux.EPOLL.CTL_DEL,
-                connection.reader.stream.socket.handle,
-                null,
-            ))) {
-                .SUCCESS => {},
-                else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
+            for (0..ready) |idx| {
+                var event = events[idx];
+                var connection: *Connection = @ptrFromInt(event.data.ptr);
+
+                switch (std.c.errno(std.c.epoll_ctl(
+                    self.epollfd,
+                    linux.EPOLL.CTL_DEL,
+                    connection.reader.stream.socket.handle,
+                    null,
+                ))) {
+                    .SUCCESS => {},
+                    else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
+                }
+
+                self.poll_list.remove(&connection.single_node);
+                self.ready_list.prepend(&connection.single_node);
             }
-
-            AtomicSinglyLinkedList.remove(&self.poll_list, &connection.single_node);
-            AtomicSinglyLinkedList.prepend(&self.ready_list, &connection.single_node);
         }
-        self.ready_event.set(self.io);
+        if (ready > 0) self.cond.broadcast(self.io);
     }
 }
 
@@ -268,13 +274,14 @@ pub fn destroy(self: *Self, ptr: *Connection) void {
 }
 
 pub fn next(self: *Self) Io.Cancelable!*Connection {
-    var node: ?*SinglyLinkedList.Node = AtomicSinglyLinkedList.popFirst(&self.ready_list);
-    while (node == null) {
-        try self.ready_event.wait(self.io);
-        self.ready_event.reset();
-        node = AtomicSinglyLinkedList.popFirst(&self.ready_list);
+    try self.mutex.lock(self.io);
+    defer self.mutex.unlock(self.io);
+
+    while (self.ready_list.first == null) {
+        try self.cond.wait(self.io, &self.mutex);
     }
 
+    const node = self.ready_list.popFirst();
     return @fieldParentPtr("single_node", node.?);
 }
 
@@ -289,26 +296,35 @@ pub fn addPoll(self: *Self, connection: *Connection) Io.Cancelable!void {
         }
     }
 
-    AtomicSinglyLinkedList.prepend(&self.poll_list, &connection.single_node);
-    var ev: linux.epoll_event = .{
-        .events = linux.EPOLL.IN,
-        .data = .{ .ptr = @intFromPtr(connection) },
-    };
+    {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
 
-    switch (std.c.errno(std.c.epoll_ctl(
-        self.epollfd,
-        linux.EPOLL.CTL_ADD,
-        connection.reader.stream.socket.handle,
-        &ev,
-    ))) {
-        .SUCCESS => {},
-        else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
+        self.poll_list.prepend(&connection.single_node);
+
+        var ev: linux.epoll_event = .{
+            .events = linux.EPOLL.IN,
+            .data = .{ .ptr = @intFromPtr(connection) },
+        };
+
+        switch (std.c.errno(std.c.epoll_ctl(
+            self.epollfd,
+            linux.EPOLL.CTL_ADD,
+            connection.reader.stream.socket.handle,
+            &ev,
+        ))) {
+            .SUCCESS => {},
+            else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
+        }
     }
 
-    self.poll_event.set(self.io);
+    self.cond.broadcast(self.io);
 }
 
 pub fn addReady(self: *Self, connection: *Connection) void {
-    AtomicSinglyLinkedList.prepend(&self.ready_list, &connection.single_node);
-    self.ready_event.set(self.io);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    self.ready_list.prepend(&connection.single_node);
+    self.cond.broadcast(self.io);
 }

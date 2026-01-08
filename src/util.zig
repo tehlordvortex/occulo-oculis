@@ -15,12 +15,11 @@ pub fn unexpectedErrno(
     logFn("unexpected errno: {}", .{err});
 
     var log_writer: Logging.ScopedWriter(level, scope) = .init(.{});
-    defer log_writer.finish();
+    defer log_writer.deinit();
 
     const t: Io.Terminal = .{ .writer = &log_writer.interface, .mode = std.log.terminalMode() };
     std.debug.writeCurrentStackTrace(.{}, t) catch log_writer.clear();
-    if (log_writer.allocating_writer.writer.buffer.len != 0)
-        log_writer.interface.writeAll("\n") catch log_writer.clear();
+    log_writer.end() catch log_writer.clear();
 
     return error.Unexpected;
 }
