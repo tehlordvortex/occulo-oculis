@@ -39,12 +39,12 @@
             .lazy = true,
         },
         .@"libjpeg-turbo" = .{
-            .url = "git+https://github.com/libjpeg-turbo/libjpeg-turbo.git?ref=3.1.2#4e151a4ad91001b3aa8c2ece2205c15f487ce320",
-            .hash = "N-V-__8AADa6lQBRlvydfpMyoUUw1t5JIfCqZ_Lb4k453Ioe",
+            .url = "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.3/libjpeg-turbo-3.1.3.tar.gz",
+            .hash = "N-V-__8AAHgflgBkS1hdmoU-Ymf0HNpny-lZi1tPse1Dclge",
         },
         .tesseract = .{
-            .url = "git+https://github.com/tesseract-ocr/tesseract.git?ref=5.5.1#3b7c70e34dea179549ed3e995872e2e019eb8477",
-            .hash = "N-V-__8AANcUfADK4BV5YDkk293D-HssAx_l5CcZMhqzi7LX",
+            .url = "https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.2.tar.gz",
+            .hash = "N-V-__8AAD54fABx_lxeEyaEUZi2iozZ5tN7aotr7wH4elO_",
         },
         .video4linux = .{
             .url = "https://linuxtv.org/downloads/v4l-utils/v4l-utils-1.30.0.tar.xz",
@@ -53,6 +53,14 @@
         .leptonica = .{
             .url = "https://github.com/DanBloomberg/leptonica/releases/download/1.86.0/leptonica-1.86.0.tar.gz",
             .hash = "N-V-__8AAIWovgGO92ZqMsvXg47clAppXLfEyEH0wfMEa2S0",
+        },
+        .miniaudio = .{
+            .url = "https://github.com/mackron/miniaudio/archive/refs/tags/0.11.23.tar.gz",
+            .hash = "N-V-__8AAPu4vwC_P5AHlL_kEON58uGgrDcJSjGq9Hc5yadh",
+        },
+        .@"alsa-lib" = .{
+            .url = "https://github.com/alsa-project/alsa-lib/archive/refs/tags/v1.2.15.2.tar.gz",
+            .hash = "N-V-__8AAEi_QwAEvMPr6oFskvL9kxquByAcoXsl-PhGFRpZ",
         },
     },
     .paths = .{

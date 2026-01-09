@@ -7,13 +7,16 @@ const SinglyLinkedList = std.SinglyLinkedList;
 const DoublyLinkedList = std.DoublyLinkedList;
 const net = std.Io.net;
 const http = std.http;
+const assert = std.debug.assert;
 
 const lib = @import("./lib.zig");
 const v4l2 = lib.v4l2;
 const jpeg = lib.jpeg;
 const turbojpeg = lib.turbojpeg;
+const miniaudio = lib.miniaudio;
 
 const util = @import("util.zig");
+const EventSource = util.EventSource;
 const HaltFlag = util.HaltFlag;
 const panicErr = util.panicErr;
 
@@ -22,10 +25,9 @@ const Connections = @import("Connections.zig");
 const Connection = Connections.Connection;
 
 test {
-    _ = lib;
-    _ = util;
+    _ = miniaudio;
     _ = Logging;
-    _ = Connections;
+    _ = jpeg;
 }
 
 var threaded: Threaded = .init_single_threaded;
@@ -42,10 +44,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
+    const cpu_count = try std.Thread.getCpuCount();
     threaded = .init(allocator, .{
         .environ = init.environ,
+        .async_limit = .limited(cpu_count + 6),
     });
-    threaded.setAsyncLimit(.limited(threaded.async_limit.toInt().? + 5));
     defer threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -80,6 +83,18 @@ fn juicyMain(init: std.process.Init) !void {
 
     const app_config = try loadConfigFromEnv(init.environ_map);
     std.log.debug("loaded config from env config={f}", .{app_config});
+
+    var audio_ctx: miniaudio.Context = undefined;
+    try audio_ctx.init();
+    defer audio_ctx.deinit();
+
+    const audio_devices = try audio_ctx.getDevices(allocator);
+    defer allocator.free(audio_devices);
+
+    const mic_device_info = findAlsaDeviceByPath(audio_devices, app_config.mic_ctrl_dev) orelse {
+        std.log.err("failed to find alsa device for {s}, found devices: {any}", .{ app_config.mic_ctrl_dev, audio_devices });
+        return error.CaptureDeviceNotFound;
+    };
 
     const address = try net.IpAddress.parse("::", app_config.port);
     var server = try address.listen(io, .{ .reuse_address = true });
@@ -121,6 +136,7 @@ fn juicyMain(init: std.process.Init) !void {
         .io = io,
         .config = app_config,
         .last_frame = undefined,
+        .audio_stream = undefined,
     };
 
     var connections: Connections = try .init(allocator, io);
@@ -131,15 +147,47 @@ fn juicyMain(init: std.process.Init) !void {
         .io = io,
         .app_config = app_config,
         .buffer = frame_buffer[0..app_config.raw_frame_size],
+        .event_source = .{ .io = io },
     };
     app_ctx.last_frame = &last_frame;
     defer last_frame.deinit();
 
+    var audio_stream: AudioStream = .{
+        .allocator = allocator,
+        .io = io,
+        .writer = undefined,
+        .event_source = .{ .io = io },
+    };
+    audio_stream.writer = .init(&audio_stream);
+    app_ctx.audio_stream = &audio_stream;
+    defer audio_stream.deinit();
+
+    var encoder: miniaudio.Encoder = undefined;
+    try encoder.init(.{ .stream = &audio_stream.writer.interface });
+    defer encoder.deinit();
+
+    var mic_device: miniaudio.Device = undefined;
+    try mic_device.init(.{
+        .id = mic_device_info.id,
+        .context = &audio_ctx,
+        .type = .{ .capture = &encoder },
+    });
+    defer mic_device.deinit();
+
+    var start_event: Io.Event = .unset;
     var group: Io.Group = .init;
     defer group.cancel(io);
 
+    try group.concurrent(io, runMic, .{
+        &app_ctx,
+        &start_event,
+        &mic_device,
+        &mic_device_info,
+    });
+
     try group.concurrent(io, runCamera, .{
         &app_ctx,
+        &start_event,
         &cam,
         frame_buffer[app_config.raw_frame_size..],
     });
@@ -150,6 +198,7 @@ fn juicyMain(init: std.process.Init) !void {
         &connections,
     });
 
+    start_event.set(io);
     group.await(io) catch return;
 }
 
@@ -184,6 +233,7 @@ const AppContext = struct {
     allocator: std.mem.Allocator,
     config: AppConfig,
     last_frame: *SharedFrame,
+    audio_stream: *AudioStream,
 };
 
 fn loadConfigFromEnv(env_map: *const std.process.Environ.Map) !AppConfig {
@@ -283,14 +333,156 @@ fn loadConfigFromEnv(env_map: *const std.process.Environ.Map) !AppConfig {
     return config;
 }
 
+fn findAlsaDeviceByPath(devices: []miniaudio.Context.DeviceInfo, ctrl_path: []const u8) ?miniaudio.Context.DeviceInfo {
+    const basename = Io.Dir.path.basename(ctrl_path);
+    assert(std.mem.startsWith(u8, basename, "controlC"));
+    const ctrl_idx = basename["controlC".len..];
+
+    for (devices) |device| {
+        const id_base: [*c]const u8 = @ptrCast(&device.id.alsa);
+        // alsa ids are strings of the form :<num>,<num>
+        const id = std.mem.trimStart(u8, std.mem.span(id_base), ":");
+
+        var split = std.mem.splitScalar(u8, id, ',');
+        const idx = split.next().?;
+        if (std.mem.eql(u8, ctrl_idx, idx)) return device;
+    }
+
+    return null;
+}
+
+const AudioStream = struct {
+    allocator: Allocator,
+    io: std.Io,
+    writer: Writer,
+    event_source: EventSource,
+    mutex: Io.Mutex = .init,
+    sinks: SinglyLinkedList = .{},
+
+    const Sink = struct {
+        allocator: Allocator,
+        stream: *AudioStream,
+        event_source: EventSource,
+        writer: ?*Io.Writer = null,
+        err: ?Error = null,
+        event: Io.Event = .unset,
+        node: SinglyLinkedList.Node = .{},
+
+        const Error = Io.Writer.Error || Allocator.Error || error{Stopped};
+
+        fn start(self: *Sink, w: *Io.Writer) !void {
+            {
+                // Writes the header bytes into the writer
+                var encoder: miniaudio.Encoder = undefined;
+                try encoder.init(.{ .stream = w });
+                defer encoder.deinit();
+            }
+
+            self.writer = w;
+        }
+
+        fn waitAndDeinit(self: *Sink) void {
+            self.event.waitUncancelable(self.stream.io);
+            self.event_source.deinit();
+            self.allocator.destroy(self);
+        }
+
+        fn enqueue(self: *Sink) !void {
+            if (self.writer == null) return error.CannotEnqueueStoppedSink;
+
+            try self.stream.mutex.lock(self.stream.io);
+            defer self.stream.mutex.unlock(self.stream.io);
+
+            self.stream.sinks.prepend(&self.node);
+            self.event.reset();
+        }
+    };
+
+    const Writer = struct {
+        stream: *AudioStream,
+        interface: Io.Writer,
+
+        fn init(stream: *AudioStream) Writer {
+            return .{
+                .stream = stream,
+                .interface = .{
+                    .buffer = &.{},
+                    .vtable = &.{ .drain = drain },
+                },
+            };
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const aw: *Writer = @alignCast(@fieldParentPtr("interface", w));
+            const count_splat = Io.Writer.countSplat(data, splat);
+            assert(data.len == 1);
+
+            {
+                const prev_cancel_prot = aw.stream.io.swapCancelProtection(.blocked);
+                defer _ = aw.stream.io.swapCancelProtection(prev_cancel_prot);
+
+                var group: Io.Group = .init;
+                defer group.cancel(aw.stream.io);
+
+                {
+                    aw.stream.mutex.lockUncancelable(aw.stream.io);
+                    defer aw.stream.mutex.unlock(aw.stream.io);
+
+                    while (aw.stream.sinks.popFirst()) |node| {
+                        aw.stream.mutex.unlock(aw.stream.io);
+                        const sink: *Sink = @alignCast(@fieldParentPtr("node", node));
+                        group.async(aw.stream.io, forwardToSink, .{ aw, sink, data, splat });
+                        aw.stream.mutex.lockUncancelable(aw.stream.io);
+                    }
+                }
+
+                group.await(aw.stream.io) catch unreachable;
+            }
+
+            return count_splat;
+        }
+
+        fn forwardToSink(self: *Writer, sink: *Sink, data: []const []const u8, splat: usize) void {
+            defer sink.event.set(self.stream.io);
+            defer sink.event_source.notify();
+
+            const data_dup = self.stream.allocator.dupe([]const u8, data) catch |err| {
+                sink.err = err;
+                return;
+            };
+            defer self.stream.allocator.free(data_dup);
+
+            sink.writer.?.writeSplatAll(data_dup, splat) catch |err| switch (err) {
+                error.WriteFailed => {
+                    sink.err = err;
+                    return;
+                },
+            };
+        }
+    };
+
+    fn deinit(self: *AudioStream) void {
+        self.mutex.lockUncancelable(self.io);
+
+        while (self.sinks.popFirst()) |node| {
+            var sink: *Sink = @alignCast(@fieldParentPtr("node", node));
+            sink.err = error.Stopped;
+            sink.event_source.notify();
+            sink.event.set(self.io);
+        }
+
+        self.* = undefined;
+    }
+};
+
 const SharedFrame = struct {
     allocator: Allocator,
     io: std.Io,
     buffer: []u8,
     app_config: AppConfig,
+    event_source: EventSource,
     image: ?[]const u8 = null,
     mutex: Io.Mutex = .init,
-    pending_callbacks: SinglyLinkedList = .{},
     jpeg_buffer: ?turbojpeg.Buffer = null,
 
     fn deinit(self: *SharedFrame) void {
@@ -300,39 +492,8 @@ const SharedFrame = struct {
             buffer.deinit();
         }
 
-        self.notify();
+        self.event_source.deinit();
         self.* = undefined;
-    }
-
-    fn onChange(self: *SharedFrame, callback: *util.Callback) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        self.pending_callbacks.prepend(&callback.node);
-    }
-
-    fn notify(self: *SharedFrame) void {
-        var deinit_list: std.SinglyLinkedList = .{};
-        defer while (deinit_list.popFirst()) |node| {
-            const callback: *util.Callback = @fieldParentPtr("node", node);
-            callback.deinit();
-        };
-
-        {
-            const prev_cancel_prot = self.io.swapCancelProtection(.blocked);
-            defer _ = self.io.swapCancelProtection(prev_cancel_prot);
-
-            var group: Io.Group = .init;
-
-            while (self.pending_callbacks.popFirst()) |node| {
-                deinit_list.prepend(node);
-
-                const callback: *util.Callback = @fieldParentPtr("node", node);
-                group.async(self.io, util.Callback.call, .{callback});
-            }
-
-            group.await(self.io) catch unreachable;
-        }
     }
 
     /// The raw MJPEG frames might be missing Huffman tables,
@@ -364,16 +525,33 @@ const SharedFrame = struct {
     }
 };
 
-const ConnQueue = Io.Queue(net.Stream);
+fn runMic(
+    app_ctx: *AppContext,
+    start_event: *Io.Event,
+    mic_device: *miniaudio.Device,
+    mic_device_info: *const miniaudio.Context.DeviceInfo,
+) Io.Cancelable!void {
+    try start_event.wait(app_ctx.io);
 
-fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) Io.Cancelable!void {
+    mic_device.start() catch |err| panicErr(err);
+    defer mic_device.stop() catch |err| panicErr(err);
+
+    std.log.info("audio streaming mic={s} path={s}", .{
+        mic_device_info.name,
+        app_ctx.config.mic_ctrl_dev,
+    });
+
+    try HaltFlag.event.wait(app_ctx.io);
+}
+
+fn runCamera(app_ctx: *AppContext, start_event: *Io.Event, cam: *v4l2, frame_buffer: []u8) Io.Cancelable!void {
     const io, var last_frame = .{ app_ctx.io, app_ctx.last_frame };
-    defer HaltFlag.event.set(io);
+    try start_event.wait(io);
 
     cam.startStreaming() catch |err| panicErr(err);
     defer cam.stopStreaming() catch |err| panicErr(err);
 
-    std.log.info("streaming camera={s} n_buffers={} format={f} width={} height={}", .{
+    std.log.info("video streaming camera={s} n_buffers={} format={f} width={} height={}", .{
         cam.path,
         cam.buffers.len,
         v4l2.FourCC.fromStr("MJPG"),
@@ -412,17 +590,13 @@ fn runCamera(app_ctx: *AppContext, cam: *v4l2, frame_buffer: []u8) Io.Cancelable
                 last_frame.jpeg_buffer = null;
             }
 
-            last_frame.notify();
+            last_frame.event_source.notify();
         }
-        std.log.debug("last_frame.notify frame.len={}", .{jpeg_frame.len});
     }
 }
 
 fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Connections) Io.Cancelable!void {
     const io = app_ctx.io;
-    defer HaltFlag.event.set(io);
-
-    defer std.log.debug("handleConnections finished", .{});
 
     var group: Io.Group = .init;
     defer group.cancel(io);
@@ -459,15 +633,15 @@ fn handleConnections(app_ctx: *AppContext, server: *net.Server, connections: *Co
             ) catch |err| panicErr(err);
         }
 
-        const res = io.select(.{
+        const res = try io.select(.{
             .new = &new_fut.?,
             .existing = &existing_fut.?,
-        }) catch |err| return err;
+        });
 
         var connection: *Connection = undefined;
         switch (res) {
             .existing => |existing_res| {
-                connection = existing_res catch |err| return err;
+                connection = try existing_res;
                 existing_fut = null;
 
                 group.async(io, handleConnection, .{ app_ctx, connections, connection });
@@ -550,10 +724,14 @@ fn handleConnectionFallible(app_ctx: *AppContext, connections: *Connections, con
 
 const StreamRequestContext = struct {
     allocator: std.mem.Allocator,
-    state: union(enum) {
+    state: State,
+
+    const State = union(enum) {
         initial,
-        streaming: struct { body_writer: std.http.BodyWriter },
-    },
+        streaming: Streaming,
+
+        const Streaming = struct { body_writer: std.http.BodyWriter };
+    };
 
     fn deinit(ptr: ?*anyopaque) void {
         const self: *StreamRequestContext = @ptrCast(@alignCast(ptr));
@@ -578,6 +756,51 @@ const StreamRequestContext = struct {
     }
 };
 
+const AudioStreamRequestContext = struct {
+    allocator: std.mem.Allocator,
+    state: State,
+
+    const State = union(enum) {
+        initial,
+        streaming: Streaming,
+
+        const Streaming = struct {
+            sink: ?*AudioStream.Sink = null,
+            body_writer: std.http.BodyWriter,
+        };
+    };
+
+    fn deinit(ptr: ?*anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        switch (self.state) {
+            .initial => {},
+            .streaming => |state| {
+                if (state.sink) |sink| {
+                    sink.waitAndDeinit();
+                }
+            },
+        }
+        self.allocator.destroy(self);
+    }
+
+    fn fromContext(allocator: Allocator, ctx: ?Connection.RequestContext) !*@This() {
+        if (ctx) |context| {
+            return @ptrCast(@alignCast(context.ptr));
+        }
+
+        const context = try allocator.create(@This());
+        context.* = .{ .allocator = allocator, .state = .initial };
+        return context;
+    }
+
+    fn toContext(self: *@This()) Connection.RequestContext {
+        return .{
+            .ptr = self,
+            .vtable = &.{ .deinit = deinit },
+        };
+    }
+};
+
 fn logRequest(connection: *Connection, status: http.Status) void {
     if (connection.request_context == null) {
         std.log.info("handled method={t} target={s} status={} client={f} ", .{
@@ -592,7 +815,6 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
     defer if (app_ctx.config.log_requests and connection.request_context == null) {};
 
     const io, var last_frame = .{ app_ctx.io, app_ctx.last_frame };
-    _ = io;
     const allocator = connection.allocator;
     const method = connection.head.?.method;
     const path = connection.uri.?.path.percent_encoded;
@@ -623,15 +845,15 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
 
         connection.resetContext();
         connection.request_context = .empty();
-        const callback = try util.Callback.init(
-            connection.concurrent_allocator.allocator(),
+        const callback = try EventSource.Callback.init(
+            allocator,
             Connections.addReady,
             .{ connections, connection },
         );
-        last_frame.onChange(callback);
+        last_frame.event_source.onChange(callback);
         return;
     } else if (method == .GET and std.mem.eql(u8, path, "/stream")) {
-        var ctx: *StreamRequestContext = try StreamRequestContext.fromContext(
+        var ctx = try StreamRequestContext.fromContext(
             connection.concurrent_allocator.allocator(),
             connection.request_context,
         );
@@ -682,19 +904,96 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
                     result catch {
                         connection.resetContext();
                         if (app_ctx.config.log_requests) logRequest(connection, .ok);
-                        return error.Canceled;
+                        return error.HttpConnectionClosing;
                     };
-
-                    std.log.debug("sent frame frame.len={} client={f}", .{ image.len, connection.reader.stream.socket.address });
                 }
 
-                const args = .{ connections, connection };
-                const callback = try util.Callback.init(
-                    connection.concurrent_allocator.allocator(),
+                const callback = try EventSource.Callback.init(
+                    allocator,
                     Connections.addReady,
-                    args,
+                    .{ connections, connection },
                 );
-                last_frame.onChange(callback);
+                last_frame.event_source.onChange(callback);
+                return;
+            },
+        }
+    } else if (method == .GET and std.mem.eql(u8, path, "/stream/audio")) {
+        var ctx = try AudioStreamRequestContext.fromContext(
+            connection.concurrent_allocator.allocator(),
+            connection.request_context,
+        );
+        connection.request_context = ctx.toContext();
+
+        switch (ctx.state) {
+            .initial => {
+                const headers = [_]http.Header{
+                    .{ .name = "content-type", .value = "audio/wav" },
+                };
+
+                ctx.state = .{
+                    .streaming = .{
+                        .body_writer = try connection.request.?.respondStreaming(&.{}, .{
+                            .respond_options = .{
+                                .keep_alive = connection.head.?.keep_alive,
+                                .extra_headers = &headers,
+                            },
+                        }),
+                    },
+                };
+                var state = &ctx.state;
+
+                if (state.streaming.body_writer.isEliding()) {
+                    try state.streaming.body_writer.end();
+
+                    connection.resetContext();
+                    if (app_ctx.config.log_requests) logRequest(connection, .ok);
+                    try connections.addPoll(connection);
+                    return;
+                }
+
+                var sink = try ctx.allocator.create(AudioStream.Sink);
+                sink.* = .{
+                    .allocator = ctx.allocator,
+                    .stream = app_ctx.audio_stream,
+                    .event_source = .{ .io = io },
+                };
+                state.streaming.sink = sink;
+                errdefer sink.event.set(io); // Ensure we can deinit
+
+                const callback = try EventSource.Callback.init(
+                    allocator,
+                    Connections.addReady,
+                    .{ connections, connection },
+                );
+                sink.event_source.onChange(callback);
+
+                try sink.start(&state.streaming.body_writer.writer);
+                try state.streaming.body_writer.flush();
+                try sink.enqueue();
+
+                return;
+            },
+            .streaming => |*state| {
+                if (state.sink.?.err) |err| {
+                    connection.resetContext();
+                    if (app_ctx.config.log_requests) logRequest(connection, .ok);
+
+                    return switch (err) {
+                        error.WriteFailed => error.HttpConnectionClosing,
+                        else => err,
+                    };
+                }
+
+                const callback = try EventSource.Callback.init(
+                    allocator,
+                    Connections.addReady,
+                    .{ connections, connection },
+                );
+                state.sink.?.event_source.onChange(callback);
+
+                try state.body_writer.flush();
+                try state.sink.?.enqueue();
+
                 return;
             },
         }

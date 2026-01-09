@@ -27,12 +27,17 @@ run = "docker buildx build --target=tessdata --output=./vendor/tessdata ."
 [tasks.'docker:build:frame_exporter']
 dir = "{{ config_root }}"
 sources = ["Dockerfile", "src/**/*.zig", "build.zig", "build.zig.zon"]
-run = "docker buildx build --platform=$BUILDX_PLATFORMS --progress=plain --build-arg=EXE=frame_exporter --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_exporter --tag=$REPO/frame_exporter:$TAG ."
+run = "docker buildx build --platform=$BUILDX_PLATFORMS --build-arg=EXE=frame_exporter --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_exporter --tag=$REPO/frame_exporter:$TAG ."
 
 [tasks.'docker:build:frame_reader']
 dir = "{{ config_root }}"
 sources = ["Dockerfile", "src/**/*.zig", "build.zig", "build.zig.zon"]
-run = "docker buildx build --platform=$BUILDX_PLATFORMS --progress=plain --build-arg=EXE=frame_reader --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_reader --tag=$REPO/frame_reader:$TAG ."
+run = "docker buildx build --platform=$BUILDX_PLATFORMS --build-arg=EXE=frame_reader --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=frame_reader --tag=$REPO/frame_reader:$TAG ."
+
+[tasks.'docker:build:tests']
+dir = "{{ config_root }}"
+sources = ["Dockerfile", "src/**/*.zig", "build.zig", "build.zig.zon"]
+run = "docker buildx build --platform=$BUILDX_PLATFORMS --build-arg=EXE=binaries:test --build-arg=\"ZIG_BUILD_FLAGS=$ZIG_BUILD_FLAGS\" --target=tests --tag=$REPO/tests:$TAG ."
 
 [tasks.'docker:push:frame_exporter']
 dir = "{{ config_root }}"
@@ -45,9 +50,14 @@ run = "docker push $REPO/frame_reader:$TAG"
 [tasks.'docker:run:frame_exporter']
 dir = "{{ config_root }}"
 depends = "docker:build:frame_exporter"
-run = "docker run --rm -it -e LOG_REQUESTS -e CAMERA -e WIDTH -e HEIGHT -e $MIC -e $MIC_CTRL --device $CAMERA --device $MIC --device $MIC_CTRL -p $PORT:3000 --ulimit core=-1  -v ./tmp/frame_exporter:/app/data $REPO/frame_exporter:$TAG"
+run = "docker run --rm -it -e LOG_REQUESTS -e CAMERA -e WIDTH -e HEIGHT -e MIC -e MIC_CTRL --device $CAMERA --device $MIC --device $MIC_CTRL -p $PORT:3000 --ulimit core=-1  -v ./tmp/frame_exporter:/app/data $REPO/frame_exporter:$TAG"
 
 [tasks.'docker:run:frame_reader']
 dir = "{{ config_root }}"
 depends = "docker:build:frame_reader"
-run = "docker run --rm -it -e EXPORTER_URL --ulimit core=-1  -v ./tmp/frame_reader:/app/data $REPO/frame_reader:$TAG"
+run = "docker run --rm -it -e EXPORTER_URL  -v ./tmp/frame_reader:/app/data $REPO/frame_reader:$TAG"
+
+[tasks.'docker:run:tests']
+dir = "{{ config_root }}"
+depends = "docker:build:tests"
+run = "docker run --rm -it -v ./tmp/tests:/app/data $REPO/tests:$TAG"

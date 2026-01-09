@@ -7,7 +7,7 @@ ADD ${ENG_TESSDATA_URL} /
 
 FROM --platform=${BUILDPLATFORM} alpine:edge AS builder
 
-RUN apk add --no-cache cmake ninja python3 nasm
+RUN apk add --no-cache cmake ninja python3 nasm make libtool automake autoconf
 COPY --from=zig / /usr
 
 ENV ZIG=zig
@@ -33,18 +33,30 @@ RUN --mount=type=cache,target=${ZIG_LOCAL_CACHE_DIR} \
   --mount=type=cache,target=${ZIG_GLOBAL_CACHE_DIR} \
   . /build/docker/target.sh && sh -c "${ZIG} build ${EXE} -Dtarget=\${TARGET} ${ZIG_BUILD_FLAGS}"
 
-FROM alpine:edge AS frame_exporter
-# RUN apk add --no-cache gcompat
+FROM alpine:edge AS tests
+
+WORKDIR /app
+COPY --from=builder /build/zig-out/bin/test:* /app/
+COPY --from=builder /build/zig-out/share/alsa /app/share/alsa
+COPY docker/test.sh /app/test.sh
+
+ENV ALSA_CONFIG_DIR=/app/share/alsa
+VOLUME [ "/app/data" ]
+WORKDIR /app/data
+ENTRYPOINT [ "/app/test.sh", "/app" ]
+
+FROM scratch AS frame_exporter
 
 WORKDIR /app
 COPY --from=builder /build/zig-out/bin/frame_exporter /app/frame_exporter
+COPY --from=builder /build/zig-out/share/alsa /app/share/alsa
 
+ENV ALSA_CONFIG_DIR=/app/share/alsa
 VOLUME [ "/app/data" ]
 WORKDIR /app/data
 ENTRYPOINT [ "/app/frame_exporter" ]
 
-FROM alpine:edge AS frame_reader
-# RUN apk add --no-cache gcompat
+FROM scratch AS frame_reader
 
 WORKDIR /app
 COPY --from=tessdata / /app/tessdata

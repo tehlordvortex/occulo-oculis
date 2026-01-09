@@ -7,3 +7,4 @@
 #include <turbojpeg.h>
 #include <allheaders.h> // leptonica
 #include <tesseract/capi.h>
+#include <miniaudio.h>

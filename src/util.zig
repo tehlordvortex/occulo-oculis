@@ -47,102 +47,6 @@ pub fn environMapContainsUnempty(map: std.process.Environ.Map, key: []const u8) 
     return value.len != 0;
 }
 
-pub fn Futures(Result: type) type {
-    return struct {
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        worker_started: bool = false,
-        worker_notify: std.Io.Event = .unset,
-        worker_fut: ?std.Io.Future(void) = null,
-        linked_list: SinglyLinkedList = .{},
-        mutex: std.Io.Mutex = .init,
-
-        pub const Future = std.Io.Future(Result);
-
-        const Item = struct {
-            future: Future,
-            node: SinglyLinkedList.Node = .{},
-        };
-        const Self = Futures(Result);
-
-        const log = std.log.scoped(.futures);
-
-        pub fn cancel(self: *Self) void {
-            if (@atomicLoad(bool, &self.worker_started, .seq_cst)) {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-
-                self.worker_fut.?.cancel(self.io);
-            }
-
-            // while (AtomicSinglyLinkedList.popFirst(&self.linked_list)) |node| {
-            //     const item: *Item = @fieldParentPtr("node", node);
-            //     _ = item.future.cancel(self.io);
-            //     self.allocator.destroy(item);
-            // }
-
-            self.* = undefined;
-        }
-
-        pub fn add(self: *Self, future: Future) Allocator.Error!void {
-            if (@atomicLoad(bool, &self.worker_started, .acquire) == false) {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-
-                if (!self.worker_started) {
-                    self.worker_fut = self.io.concurrent(worker, .{self}) catch |err| panicErr(err);
-                    @atomicStore(bool, &self.worker_started, true, .release);
-                }
-            }
-
-            const item = try self.allocator.create(Item);
-            item.* = .{ .future = future };
-            errdefer self.allocator.destroy(item);
-
-            AtomicSinglyLinkedList.prepend(&self.linked_list, &item.node);
-            self.worker_notify.set(self.io);
-        }
-
-        fn worker(self: *Self) void {
-            defer log.debug("worker stopped result_type={}", .{Result});
-
-            defer while (self.linked_list.popFirst()) |node| {
-                const item: *Item = @fieldParentPtr("node", node);
-                self.cancelItem(item);
-            };
-
-            var pool = std.Io.Threaded.init(self.allocator, .{});
-            defer pool.deinit();
-
-            while (true) {
-                {
-                    var group: std.Io.Group = .init;
-                    defer group.cancel(pool.io());
-
-                    while (AtomicSinglyLinkedList.popFirst(&self.linked_list)) |node| {
-                        const item: *Item = @fieldParentPtr("node", node);
-                        group.async(pool.io(), awaitItem, .{ self, item });
-                    }
-
-                    group.await(pool.io()) catch return;
-                }
-
-                self.worker_notify.wait(self.io) catch return;
-                self.worker_notify.reset();
-            }
-        }
-
-        fn awaitItem(self: *Self, item: *Item) void {
-            _ = item.future.await(self.io);
-            self.allocator.destroy(item);
-        }
-
-        fn cancelItem(self: *Self, item: *Item) void {
-            _ = item.future.cancel(self.io);
-            self.allocator.destroy(item);
-        }
-    };
-}
 pub const HaltFlag = struct {
     var io: std.Io = undefined;
     var old_io_action: std.posix.Sigaction = undefined;
@@ -263,22 +167,6 @@ pub const AtomicSinglyLinkedList = struct {
     }
 };
 
-// pub fn atomicAppend(list: *std.DoublyLinkedList, node: *std.DoublyLinkedList.Node) void {
-//     while (true) {
-//         const last = @atomicLoad(?*std.DoublyLinkedList.Node, &list.last, .acquire);
-//         @atomicStore(?*std.DoublyLinkedList.Node, &node.prev, last, .release);
-//         if (@cmpxchgWoleak(
-//             ?*std.DoublyLinkedList.Node,
-//             &list.last,
-//             last,
-//             node,
-//             .release,
-//             .acquire,
-//         ) == null) break;
-//     }
-//
-// }
-//
 pub fn Pool(comptime T: type) type {
     return struct {
         size: usize,
@@ -373,6 +261,20 @@ pub const ConcurrentAllocator = struct {
     child_allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
 
+    pub const FixedBuffer = struct {
+        fba: std.heap.FixedBufferAllocator,
+        concurrent_allocator: ConcurrentAllocator,
+
+        pub fn init(self: *FixedBuffer, io: Io, buffer: []u8) void {
+            self.* = .{ .fba = .init(buffer), .concurrent_allocator = undefined };
+            self.concurrent_allocator = .{ .io = io, .child_allocator = self.fba.allocator() };
+        }
+
+        pub fn allocator(self: *FixedBuffer) Allocator {
+            return self.concurrent_allocator.allocator();
+        }
+    };
+
     pub fn allocator(self: *ConcurrentAllocator) std.mem.Allocator {
         return .{
             .ptr = self,
@@ -422,51 +324,123 @@ pub const ConcurrentAllocator = struct {
     }
 };
 
-pub const Callback = struct {
-    allocator: std.mem.Allocator,
-    func: *const fn (ctx: *anyopaque) void,
-    node: SinglyLinkedList.Node = .{},
-    alloc_len: usize,
-    ctx_alignment: std.mem.Alignment,
+/// technically just a ChangeSource tbh, can't do different kinds of events
+pub const EventSource = struct {
+    const Self = @This();
 
-    const alignment: std.mem.Alignment = .of(Callback);
+    io: Io,
+    mutex: Io.Mutex = .init,
+    pending_callbacks: SinglyLinkedList = .{},
 
-    pub fn init(allocator: std.mem.Allocator, func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Callback {
-        const Args = @TypeOf(args);
-        const args_alignment: std.mem.Alignment = .of(Args);
+    pub const Callback = struct {
+        allocator: std.mem.Allocator,
+        func: *const fn (ctx: *anyopaque) void,
+        node: SinglyLinkedList.Node = .{},
+        alloc_len: usize,
+        ctx_alignment: std.mem.Alignment,
 
-        const run = struct {
-            fn run(ctx: *const anyopaque) void {
-                const args_casted: *const Args = @ptrCast(@alignCast(ctx));
-                @call(.auto, func, args_casted.*);
-            }
-        }.run;
+        const alignment: std.mem.Alignment = .of(Callback);
 
-        const ctx: []const u8 = @ptrCast(&args);
-        const alloc_len = args_alignment.forward(@sizeOf(Callback) + @sizeOf(Args));
-        const self: *Callback = @ptrCast(@alignCast(try allocator.alignedAlloc(u8, alignment, alloc_len)));
-        self.* = .{
-            .allocator = allocator,
-            .func = &run,
-            .alloc_len = alloc_len,
-            .ctx_alignment = args_alignment,
+        pub fn init(allocator: std.mem.Allocator, func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Callback {
+            const Args = @TypeOf(args);
+            const args_alignment: std.mem.Alignment = .of(Args);
+
+            const run = struct {
+                fn run(ctx: *const anyopaque) void {
+                    const args_casted: *const Args = @ptrCast(@alignCast(ctx));
+                    @call(.auto, func, args_casted.*);
+                }
+            }.run;
+
+            const ctx: []const u8 = @ptrCast(&args);
+            const alloc_len = args_alignment.forward(@sizeOf(Callback) + @sizeOf(Args));
+            const self: *Callback = @ptrCast(@alignCast(try allocator.alignedAlloc(u8, alignment, alloc_len)));
+            self.* = .{
+                .allocator = allocator,
+                .func = &run,
+                .alloc_len = alloc_len,
+                .ctx_alignment = args_alignment,
+            };
+            @memcpy(self.ctxPointer()[0..ctx.len], ctx);
+            return self;
+        }
+
+        fn deinit(self: *Callback) void {
+            const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
+            self.allocator.free(base[0..self.alloc_len]);
+        }
+
+        fn call(self: *Callback) void {
+            self.func(self.ctxPointer());
+        }
+
+        pub fn callAndDeinit(self: *Callback) void {
+            self.call();
+            self.deinit();
+        }
+
+        fn ctxPointer(self: *Callback) [*]u8 {
+            const base: [*]u8 = @ptrCast(self);
+            const ctx_offset = self.ctx_alignment.forward(@intFromPtr(self) + @sizeOf(Callback)) - @intFromPtr(self);
+            return base + ctx_offset;
+        }
+    };
+
+    pub fn deinit(self: *Self) void {
+        {
+            const prev_cancel_prot = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(prev_cancel_prot);
+
+            self.mutex.lock(self.io) catch |err| switch (err) {
+                error.Canceled => unreachable,
+            };
+
+            self.notifyLocked() catch |err| switch (err) {
+                error.Canceled => unreachable,
+            };
+        }
+
+        self.* = undefined;
+    }
+
+    pub fn onChange(self: *Self, callback: *Callback) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        self.pending_callbacks.prepend(&callback.node);
+    }
+
+    pub fn notify(self: *Self) void {
+        const prev_cancel_prot = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(prev_cancel_prot);
+
+        self.mutex.lock(self.io) catch |err| switch (err) {
+            error.Canceled => unreachable,
         };
-        @memcpy(self.ctxPointer()[0..ctx.len], ctx);
-        return self;
+        defer self.mutex.unlock(self.io);
+
+        self.notifyLocked() catch |err| switch (err) {
+            error.Canceled => unreachable,
+        };
     }
 
-    pub fn deinit(self: *Callback) void {
-        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
-        self.allocator.free(base[0..self.alloc_len]);
-    }
+    fn notifyLocked(self: *Self) Io.Cancelable!void {
+        var group: Io.Group = .init;
+        defer group.cancel(self.io);
 
-    pub fn call(self: *Callback) void {
-        self.func(self.ctxPointer());
-    }
+        var deinit_list: SinglyLinkedList = .{};
+        defer while (deinit_list.popFirst()) |node| {
+            const callback: *Callback = @fieldParentPtr("node", node);
+            callback.deinit();
+        };
 
-    fn ctxPointer(self: *Callback) [*]u8 {
-        const base: [*]u8 = @ptrCast(self);
-        const ctx_offset = self.ctx_alignment.forward(@intFromPtr(self) + @sizeOf(Callback)) - @intFromPtr(self);
-        return base + ctx_offset;
+        while (self.pending_callbacks.popFirst()) |node| {
+            deinit_list.prepend(node);
+
+            const callback: *Callback = @fieldParentPtr("node", node);
+            group.async(self.io, Callback.call, .{callback});
+        }
+
+        try group.await(self.io);
     }
 };
