@@ -103,9 +103,9 @@ pub fn Writer(comptime config: WriterConfig) type {
                 config.logFn(config.level, config.scope, "{s}", .{line});
             }
 
-            const remaining = bytes_written[last_newline..];
+            const remaining = bytes_written[last_newline + 1 ..];
             // All that's left is the last \n
-            if (remaining.len == 1) {
+            if (remaining.len == 0) {
                 w.clear();
                 return count_splat;
             }
@@ -123,8 +123,10 @@ pub fn Writer(comptime config: WriterConfig) type {
             );
 
             @memcpy(new_buffer, remaining);
+
+            w.clear();
             w.allocating_writer.writer.buffer = new_buffer;
-            w.allocating_writer.writer.end = 0;
+            w.allocating_writer.writer.end = remaining.len;
 
             return count_splat;
         }
@@ -408,7 +410,7 @@ test Writer {
             comptime assert(level == .info);
             comptime assert(std.mem.eql(u8, format, "{s}"));
 
-            std.testing.expectEqualStrings(args.@"0", "line broken over multiple writes") catch unreachable;
+            std.testing.expectEqualStrings("line broken over multiple writes", args.@"0") catch unreachable;
         }
     };
 
@@ -420,5 +422,6 @@ test Writer {
 
     try log_writer.interface.writeAll("line broken over ");
     try log_writer.interface.writeAll("multiple writes");
-    try log_writer.interface.writeAll("\n");
+    try log_writer.interface.writeAll("\nline broken");
+    try log_writer.interface.writeAll(" over multiple writes\n");
 }
