@@ -13,6 +13,14 @@ COPY --from=zig / /usr
 ENV ZIG=zig
 ENV ZIG_LOCAL_CACHE_DIR=/cache/zig-local
 ENV ZIG_GLOBAL_CACHE_DIR=/cache/zig-global
+
+ARG WIPE_ZIG_CACHE=""
+RUN --mount=type=cache,target=${ZIG_LOCAL_CACHE_DIR} \
+  --mount=type=cache,target=${ZIG_GLOBAL_CACHE_DIR} \
+  if [ "${WIPE_ZIG_CACHE}" != "" ]; then \
+  rm -rf ${ZIG_LOCAL_CACHE_DIR}/* ${ZIG_GLOBAL_CACHE_DIR}/*; \ 
+  fi
+
 WORKDIR /build
 ADD build.zig /build/
 ADD build.zig.zon /build/
@@ -31,7 +39,7 @@ ENV CMAKE_GENERATOR=Ninja
 ENV ASM_NASM=/usr/bin/nasm
 RUN --mount=type=cache,target=${ZIG_LOCAL_CACHE_DIR} \
   --mount=type=cache,target=${ZIG_GLOBAL_CACHE_DIR} \
-  . /build/docker/target.sh && sh -c "${ZIG} build ${EXE} -Dtarget=\${TARGET} ${ZIG_BUILD_FLAGS}"
+  . /build/docker/target.sh && exec sh -c "${ZIG} build ${EXE} -Dtarget=\${TARGET} ${ZIG_BUILD_FLAGS}"
 
 FROM alpine:edge AS tests
 

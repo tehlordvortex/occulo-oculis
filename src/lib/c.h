@@ -5,6 +5,6 @@
 #include <linux/videodev2.h>
 #include <jpeglib.h>
 #include <turbojpeg.h>
-#include <allheaders.h> // leptonica
+#include <leptonica/allheaders.h>
 #include <tesseract/capi.h>
 #include <miniaudio.h>
