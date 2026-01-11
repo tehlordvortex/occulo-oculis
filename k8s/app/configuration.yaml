@@ -3,6 +3,10 @@ kind: Configuration
 metadata:
   name: occulo-oculis
   namespace: akri-system
+  annotations:
+    # The configuration needs to be recreated for akri to pick up most changes,
+    # at time of writing
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
 spec:
   capacity: 1
   discoveryHandler:
@@ -11,8 +15,6 @@ spec:
       groupRecursive: true
       udevRules:
       - ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0810"
-      # - KERNEL=="video[0-9]*", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0810", ATTR{index}=="0"
-      # - SUBSYSTEM=="sound", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0810"
   brokerProperties:
     WIDTH: "1280"
     HEIGHT: "720"
@@ -29,7 +31,7 @@ spec:
 
       containers:
         - name: frame-exporter
-          image: poci.sphns.run/lab/occulo-oculis/frame_exporter:zig-Debug
+          image: poci.sphns.run/lab/occulo-oculis/frame_exporter:zig
           imagePullPolicy: Always
 
           resources:
