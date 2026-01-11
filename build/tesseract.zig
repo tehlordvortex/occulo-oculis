@@ -2,6 +2,7 @@ const std = @import("std");
 const Build = std.Build;
 const Run = std.Build.Step.Run;
 const Environ = std.process.Environ;
+const BuildConfig = @import("../build.zig").BuildConfig;
 
 pub const PrepareOutput = struct {
     run: *Build.Step.Run,
@@ -11,10 +12,10 @@ pub const PrepareOutput = struct {
 
 pub fn prepare(
     b: *Build,
+    build_config: BuildConfig,
     build_turbo_step: *Build.Step,
     tesseract_dep: *Build.Dependency,
     leptonica_dep: *Build.Dependency,
-    environ_map: *Environ.Map,
     cmake_args: []const []const u8,
     cmake_build_args: []const []const u8,
 ) PrepareOutput {
@@ -30,18 +31,24 @@ pub fn prepare(
     });
     prepare_leptonica.has_side_effects = true;
     prepare_leptonica.step.name = "cmake prepare leptonica";
-    prepare_leptonica.environ_map = environ_map;
+    prepare_leptonica.environ_map = build_config.environ_map;
     prepare_leptonica.addArgs(cmake_args);
     prepare_leptonica.addArg("-S");
     prepare_leptonica.addDirectoryArg(leptonica_dep.path(""));
     prepare_leptonica.addArg("-B");
-    const leptonica_build_path = prepare_leptonica.addOutputDirectoryArg("build_leptonica");
+    const leptonica_build_path = prepare_leptonica.addOutputDirectoryArg(std.fmt.allocPrint(
+        b.allocator,
+        "build-leptonica-{f}",
+        .{
+            build_config,
+        },
+    ) catch @panic("OOM"));
     prepare_leptonica.step.dependOn(build_turbo_step);
 
     const build_leptonica = b.addSystemCommand(&.{ "cmake", "--build" });
     build_leptonica.has_side_effects = true;
     build_leptonica.step.name = "cmake build leptonica";
-    build_leptonica.environ_map = environ_map;
+    build_leptonica.environ_map = build_config.environ_map;
     build_leptonica.addDirectoryArg(leptonica_build_path);
     build_leptonica.addArgs(cmake_build_args);
     build_leptonica.addArgs(&.{
@@ -61,12 +68,18 @@ pub fn prepare(
     });
     prepare_tesseract.step.name = "cmake prepare tesseract";
     prepare_tesseract.has_side_effects = true;
-    prepare_tesseract.environ_map = environ_map;
+    prepare_tesseract.environ_map = build_config.environ_map;
     prepare_tesseract.addArgs(cmake_args);
     prepare_tesseract.addArg("-S");
     prepare_tesseract.addDirectoryArg(tesseract_dep.path(""));
     prepare_tesseract.addArg("-B");
-    const build_path = prepare_tesseract.addOutputDirectoryArg("build");
+    const build_path = prepare_tesseract.addOutputDirectoryArg(std.fmt.allocPrint(
+        b.allocator,
+        "build-tesseract-{f}",
+        .{
+            build_config,
+        },
+    ) catch @panic("OOM"));
     prepare_tesseract.step.dependOn(&build_leptonica.step);
 
     return .{ .run = prepare_tesseract, .build_path = build_path, .leptonica_build_path = leptonica_build_path };

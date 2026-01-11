@@ -140,19 +140,17 @@ var worker_future: Io.Future(void) = undefined;
 const PendingWrite = struct {
     ts: Io.Timestamp,
     tid: std.Thread.Id,
-    alloc_len: usize,
     message: []const u8,
     write: *const fn (pw: *const PendingWrite) void,
+    destroy: bool = true,
     node: DoublyLinkedList.Node = .{},
-
-    const alignment: std.mem.Alignment = .of(PendingWrite);
 
     fn do(self: *PendingWrite) void {
         self.write(self);
 
-        if (self.alloc_len > 0) {
-            const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
-            allocator.free(base[0..self.alloc_len]);
+        if (self.destroy) {
+            const tail_alloc: *util.TailAllocation = .get(self);
+            tail_alloc.destroy(allocator);
         }
     }
 };
@@ -164,7 +162,9 @@ pub fn logFn(
     args: anytype,
 ) void {
     const tid = std.Thread.getCurrentId();
-    const now = Io.Clock.now(.real, io) catch unreachable; // duh (not really but essentially)
+    const clock: Io.Clock = .real;
+    const now = clock.now(io) catch unreachable; // duh (not really but essentially)
+
     if (worker_running.load(.acquire) == false or util.environMapContainsUnempty(environ_map, "LOG_SYNC")) {
         const prev_cancel_prot = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev_cancel_prot);
@@ -202,37 +202,38 @@ pub fn logFn(
         }
     };
 
-    const alloc_len = @sizeOf(PendingWrite) + printed.len;
-    const bytes = allocator.alignedAlloc(u8, PendingWrite.alignment, alloc_len) catch {
+    var tail_alloc = util.TailAllocation.create(
+        PendingWrite,
+        allocator,
+        printed.len,
+        .of(u8),
+    ) catch {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
 
         var pw: PendingWrite = .{
             .ts = now,
             .tid = tid,
-            .alloc_len = 0,
             .message = printed,
             .write = &WriteCallback.write,
+            .destroy = false,
         };
         return pw.do();
     };
-    errdefer allocator.free(bytes);
 
-    const message = bytes[@sizeOf(PendingWrite)..];
-    @memcpy(message, printed);
-
-    const pw: *PendingWrite = @ptrCast(@alignCast(bytes.ptr));
+    var pw: *PendingWrite = @ptrCast(@alignCast(tail_alloc.ctxPointer()));
     pw.* = .{
         .ts = now,
         .tid = tid,
-        .alloc_len = alloc_len,
-        .message = message,
+        .message = tail_alloc.tail(),
         .write = &WriteCallback.write,
     };
+    @memcpy(tail_alloc.tail(), printed);
 
     {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
+
         pending_writes.append(&pw.node);
     }
     cond.signal(io);

@@ -2,6 +2,7 @@ const std = @import("std");
 const Build = std.Build;
 const Run = std.Build.Step.Run;
 const Environ = std.process.Environ;
+const BuildConfig = @import("../build.zig").BuildConfig;
 
 pub const PrepareOutput = struct {
     run: *Build.Step.Run,
@@ -10,8 +11,8 @@ pub const PrepareOutput = struct {
 
 pub fn prepare(
     b: *Build,
+    build_config: BuildConfig,
     dep: *Build.Dependency,
-    environ_map: *Environ.Map,
     cmake_args: []const []const u8,
 ) PrepareOutput {
     const prepare_turbo = b.addSystemCommand(&.{
@@ -23,12 +24,18 @@ pub fn prepare(
     });
     prepare_turbo.has_side_effects = true;
     prepare_turbo.step.name = "cmake prepare libjpeg-turbo";
-    prepare_turbo.environ_map = environ_map;
+    prepare_turbo.environ_map = build_config.environ_map;
     prepare_turbo.addArgs(cmake_args);
     prepare_turbo.addArg("-S");
     prepare_turbo.addDirectoryArg(dep.path(""));
     prepare_turbo.addArg("-B");
-    const build_path = prepare_turbo.addOutputDirectoryArg("build");
+    const build_path = prepare_turbo.addOutputDirectoryArg(std.fmt.allocPrint(
+        b.allocator,
+        "build-libjpeg-turbo-{f}",
+        .{
+            build_config,
+        },
+    ) catch @panic("OOM"));
 
     return .{
         .run = prepare_turbo,

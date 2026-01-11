@@ -27,6 +27,14 @@ pub const Format = enum(c_uint) {
     f32 = c.ma_format_f32,
 };
 
+pub const EncodingFormat = enum(c_uint) {
+    unknown = c.ma_encoding_format_unknown,
+    wav = c.ma_encoding_format_wav,
+    flac = c.ma_encoding_format_flac,
+    mp3 = c.ma_encoding_format_mp3,
+    vorbis = c.ma_encoding_format_vorbis,
+};
+
 pub const Context = struct {
     handle: c.ma_context = std.mem.zeroes(c.ma_context),
 
@@ -128,14 +136,22 @@ pub const Encoder = struct {
         stream: *Io.Writer,
     };
 
-    pub fn init(self: *Encoder, destination: Destination) Error!void {
+    pub const InitOptions = struct {
+        destination: Destination,
+        format: Format,
+        channels: u32,
+        sample_rate: u32,
+        encoding_format: EncodingFormat,
+    };
+
+    pub fn init(self: *Encoder, options: InitOptions) Error!void {
         self.* = .{
-            .destination = destination,
+            .destination = options.destination,
             .config = c.ma_encoder_config_init(
-                c.ma_encoding_format_wav,
-                @intFromEnum(Format.f32),
-                2,
-                48000,
+                @intFromEnum(options.encoding_format),
+                @intFromEnum(options.format),
+                options.channels,
+                options.sample_rate,
             ),
         };
 
@@ -367,16 +383,6 @@ fn check(result: c.ma_result) Error!void {
         return e;
 }
 
-// test "initializes playback device" {
-//     var device = try Device.init(.{ .device_type = DeviceType.Playback });
-//     defer device.deinit();
-// }
-
-// test "initializes capture device" {
-//     var device = try Device.init(.{ .device_type = DeviceType.Capture });
-//     defer device.deinit();
-// }
-
 test "captures with encoder" {
     const io = std.testing.io;
 
@@ -387,7 +393,13 @@ test "captures with encoder" {
     var discarding: Io.Writer.Discarding = .init(&.{});
 
     var encoder: Encoder = undefined;
-    try encoder.init(.{ .stream = &discarding.writer });
+    try encoder.init(.{
+        .channels = 1,
+        .sample_rate = 44100,
+        .encoding_format = .wav,
+        .format = .u8,
+        .destination = .{ .stream = &discarding.writer },
+    });
     defer encoder.deinit();
 
     var device: Device = undefined;

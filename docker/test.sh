@@ -2,7 +2,7 @@
 set -eu
 
 bin_dir=$1
-exit_code=1
+exit_code=1 # fail if we dont run any tests
 
 for file in $bin_dir/*; do
   name=$(basename $file)

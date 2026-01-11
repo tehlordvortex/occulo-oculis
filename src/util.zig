@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
 const SinglyLinkedList = std.SinglyLinkedList;
 const DoublyLinkedList = std.DoublyLinkedList;
 
@@ -336,14 +337,11 @@ pub const EventSource = struct {
         allocator: std.mem.Allocator,
         func: *const fn (ctx: *anyopaque) void,
         node: SinglyLinkedList.Node = .{},
-        alloc_len: usize,
-        ctx_alignment: std.mem.Alignment,
 
         const alignment: std.mem.Alignment = .of(Callback);
 
         pub fn init(allocator: std.mem.Allocator, func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Callback {
             const Args = @TypeOf(args);
-            const args_alignment: std.mem.Alignment = .of(Args);
 
             const run = struct {
                 fn run(ctx: *const anyopaque) void {
@@ -353,36 +351,29 @@ pub const EventSource = struct {
             }.run;
 
             const ctx: []const u8 = @ptrCast(&args);
-            const alloc_len = args_alignment.forward(@sizeOf(Callback) + @sizeOf(Args));
-            const self: *Callback = @ptrCast(@alignCast(try allocator.alignedAlloc(u8, alignment, alloc_len)));
+            var tail_alloc: *TailAllocation = try .create(Callback, allocator, @sizeOf(Args), .of(Args));
+            const self: *Callback = @ptrCast(@alignCast(tail_alloc.ctxPointer()));
             self.* = .{
                 .allocator = allocator,
                 .func = &run,
-                .alloc_len = alloc_len,
-                .ctx_alignment = args_alignment,
             };
-            @memcpy(self.ctxPointer()[0..ctx.len], ctx);
+            @memcpy(tail_alloc.tail(), ctx);
             return self;
         }
 
         fn deinit(self: *Callback) void {
-            const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
-            self.allocator.free(base[0..self.alloc_len]);
+            var tail_alloc: *TailAllocation = .get(self);
+            tail_alloc.destroy(self.allocator);
         }
 
         fn call(self: *Callback) void {
-            self.func(self.ctxPointer());
+            var tail_alloc: *TailAllocation = .get(self);
+            self.func(tail_alloc.tailPointer());
         }
 
         pub fn callAndDeinit(self: *Callback) void {
             self.call();
             self.deinit();
-        }
-
-        fn ctxPointer(self: *Callback) [*]u8 {
-            const base: [*]u8 = @ptrCast(self);
-            const ctx_offset = self.ctx_alignment.forward(@intFromPtr(self) + @sizeOf(Callback)) - @intFromPtr(self);
-            return base + ctx_offset;
         }
     };
 
@@ -442,5 +433,64 @@ pub const EventSource = struct {
         }
 
         try group.await(self.io);
+    }
+};
+
+pub const TailAllocation = packed struct {
+    alloc_len: usize,
+    ctx_alloc_len: usize,
+    ctx_alignment: Alignment,
+    tail_alignment: Alignment,
+
+    const Self = @This();
+
+    pub fn create(comptime T: type, gpa: Allocator, len: usize, alignment: Alignment) Allocator.Error!*Self {
+        const ctx_alignment: Alignment = .of(T);
+        const ctx_alloc_len = ctx_alignment.forward(@sizeOf(Self) + @sizeOf(T));
+        const alloc_len = alignment.forward(ctx_alloc_len + len);
+        const self: *Self = @ptrCast(@alignCast(try gpa.alignedAlloc(u8, .of(Self), alloc_len)));
+        self.* = .{
+            .alloc_len = alloc_len,
+            .ctx_alloc_len = ctx_alloc_len,
+            .ctx_alignment = ctx_alignment,
+            .tail_alignment = alignment,
+        };
+        return self;
+    }
+
+    /// ptr must be allocated with create
+    pub fn get(ptr: anytype) *Self {
+        const alignment: Alignment = .of(Self);
+        const ptr_base: [*]u8 = @ptrCast(ptr);
+        const self_offset = @intFromPtr(ptr_base) - alignment.backward(@intFromPtr(ptr_base) - @sizeOf(Self));
+        return @ptrCast(@alignCast(ptr_base - self_offset));
+    }
+
+    pub fn destroy(self: *Self, gpa: Allocator) void {
+        const alignment: Alignment = .of(Self);
+        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(self);
+        gpa.free(base[0..self.alloc_len]);
+    }
+
+    pub fn ctxPointer(self: *Self) [*]u8 {
+        const base: [*]u8 = @ptrCast(self);
+        const ctx_offset = self.ctx_alignment.forward(@intFromPtr(self) + @sizeOf(Self)) - @intFromPtr(self);
+        return base + ctx_offset;
+    }
+
+    pub fn ctx(self: *Self) []u8 {
+        const ctx_len = self.ctx_alloc_len - @sizeOf(Self);
+        return self.ctxPointer()[0..ctx_len];
+    }
+
+    pub fn tailPointer(self: *Self) [*]u8 {
+        const base: [*]u8 = @ptrCast(self);
+        const tail_offset = self.tail_alignment.forward(@intFromPtr(self) + self.ctx_alloc_len) - @intFromPtr(self);
+        return base + tail_offset;
+    }
+
+    pub fn tail(self: *Self) []u8 {
+        const tail_len = self.alloc_len - self.ctx_alloc_len;
+        return self.tailPointer()[0..tail_len];
     }
 };

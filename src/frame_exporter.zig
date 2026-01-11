@@ -38,6 +38,11 @@ pub const std_options: std.Options = .{
 pub const std_options_debug_threaded_io = &threaded;
 pub const std_options_debug_io = threaded.io();
 
+const MIC_CHANNELS = 2;
+const MIC_SAMPLE_RATE = 44100;
+const MIC_ENCODING_FORMAT: miniaudio.EncodingFormat = .wav;
+const MIC_FORMAT: miniaudio.Format = .f32;
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa: std.heap.GeneralPurposeAllocator(.{}) = .init;
     gpa.backing_allocator = std.heap.c_allocator;
@@ -158,12 +163,19 @@ fn juicyMain(init: std.process.Init) !void {
         .writer = undefined,
         .event_source = .{ .io = io },
     };
-    audio_stream.writer = .init(&audio_stream);
+    try audio_stream.writer.init(&audio_stream);
+
     app_ctx.audio_stream = &audio_stream;
     defer audio_stream.deinit();
 
     var encoder: miniaudio.Encoder = undefined;
-    try encoder.init(.{ .stream = &audio_stream.writer.interface });
+    try encoder.init(.{
+        .channels = MIC_CHANNELS,
+        .sample_rate = MIC_SAMPLE_RATE,
+        .encoding_format = MIC_ENCODING_FORMAT,
+        .format = MIC_FORMAT,
+        .destination = .{ .stream = &audio_stream.writer.interface },
+    });
     defer encoder.deinit();
 
     var mic_device: miniaudio.Device = undefined;
@@ -374,7 +386,13 @@ const AudioStream = struct {
             {
                 // Writes the header bytes into the writer
                 var encoder: miniaudio.Encoder = undefined;
-                try encoder.init(.{ .stream = w });
+                try encoder.init(.{
+                    .channels = MIC_CHANNELS,
+                    .sample_rate = MIC_SAMPLE_RATE,
+                    .encoding_format = MIC_ENCODING_FORMAT,
+                    .format = MIC_FORMAT,
+                    .destination = .{ .stream = w },
+                });
                 defer encoder.deinit();
             }
 
@@ -401,10 +419,51 @@ const AudioStream = struct {
     const Writer = struct {
         stream: *AudioStream,
         interface: Io.Writer,
+        worker_future: Io.Future(void),
+        queue: Io.Queue(*PendingWrite),
+        pending_writes: SinglyLinkedList = .{},
 
-        fn init(stream: *AudioStream) Writer {
-            return .{
+        const PendingWrite = struct {
+            node: SinglyLinkedList.Node = .{},
+
+            fn create(gpa: Allocator, data: []const []const u8, splat: usize) Allocator.Error!*PendingWrite {
+                const count_splat = Io.Writer.countSplat(data, splat);
+                var tail_alloc = try util.TailAllocation.create(PendingWrite, gpa, count_splat, .of(u8));
+                var tail = tail_alloc.tail();
+
+                var offset: usize = 0;
+                for (data[0 .. data.len - 1]) |buf| {
+                    @memcpy(tail[offset .. offset + buf.len], buf);
+                    offset += buf.len;
+                }
+                for (0..splat) |_| {
+                    const buf = data[data.len - 1];
+                    @memcpy(tail[offset .. offset + buf.len], buf);
+                    offset += buf.len;
+                }
+                assert(offset == tail.len);
+
+                const self: *PendingWrite = @ptrCast(@alignCast(tail_alloc.ctxPointer()));
+                self.* = .{};
+                return self;
+            }
+
+            fn buffered(self: *PendingWrite) []const u8 {
+                var tail_alloc = util.TailAllocation.get(self);
+                return tail_alloc.tail();
+            }
+
+            fn deinit(self: *PendingWrite, gpa: Allocator) void {
+                var tail_alloc = util.TailAllocation.get(self);
+                tail_alloc.destroy(gpa);
+            }
+        };
+
+        fn init(self: *Writer, stream: *AudioStream) Io.ConcurrentError!void {
+            self.* = .{
                 .stream = stream,
+                .queue = .init(&.{}),
+                .worker_future = try stream.io.concurrent(worker, .{self}),
                 .interface = .{
                     .buffer = &.{},
                     .vtable = &.{ .drain = drain },
@@ -412,47 +471,73 @@ const AudioStream = struct {
             };
         }
 
-        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-            const aw: *Writer = @alignCast(@fieldParentPtr("interface", w));
-            const count_splat = Io.Writer.countSplat(data, splat);
-            assert(data.len == 1);
+        fn deinit(self: *Writer) void {
+            self.queue.close(self.stream.io);
+            self.worker_future.cancel(self.stream.io);
+            self.* = undefined;
+        }
 
-            {
-                const prev_cancel_prot = aw.stream.io.swapCancelProtection(.blocked);
-                defer _ = aw.stream.io.swapCancelProtection(prev_cancel_prot);
+        fn worker(self: *Writer) void {
+            while (true) {
+                var pw = self.queue.getOne(self.stream.io) catch |err| switch (err) {
+                    error.Closed, error.Canceled => return,
+                };
+                defer pw.deinit(self.stream.allocator);
+
+                const data = pw.buffered();
+
+                // const prev_cancel_prot = aw.stream.io.swapCancelProtection(.blocked);
+                // defer _ = aw.stream.io.swapCancelProtection(prev_cancel_prot);
 
                 var group: Io.Group = .init;
-                defer group.cancel(aw.stream.io);
+                defer group.cancel(self.stream.io);
 
                 {
-                    aw.stream.mutex.lockUncancelable(aw.stream.io);
-                    defer aw.stream.mutex.unlock(aw.stream.io);
+                    self.stream.mutex.lockUncancelable(self.stream.io);
+                    defer self.stream.mutex.unlock(self.stream.io);
 
-                    while (aw.stream.sinks.popFirst()) |node| {
-                        aw.stream.mutex.unlock(aw.stream.io);
+                    while (self.stream.sinks.popFirst()) |node| {
+                        self.stream.mutex.unlock(self.stream.io);
                         const sink: *Sink = @alignCast(@fieldParentPtr("node", node));
-                        group.async(aw.stream.io, forwardToSink, .{ aw, sink, data, splat });
-                        aw.stream.mutex.lockUncancelable(aw.stream.io);
+                        group.async(self.stream.io, forwardToSink, .{ self, sink, data });
+                        self.stream.mutex.lockUncancelable(self.stream.io);
                     }
                 }
 
-                group.await(aw.stream.io) catch unreachable;
+                group.await(self.stream.io) catch return;
+            }
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const aw: *Writer = @alignCast(@fieldParentPtr("interface", w));
+
+            var pw = PendingWrite.create(aw.stream.allocator, data, splat) catch |err| switch (err) {
+                error.OutOfMemory => return error.WriteFailed,
+            };
+            const count_splat = pw.buffered().len;
+
+            const prev_cancel_prot = aw.stream.io.swapCancelProtection(.blocked);
+            defer _ = aw.stream.io.swapCancelProtection(prev_cancel_prot);
+
+            const count = aw.queue.putUncancelable(aw.stream.io, &.{pw}, 0) catch |err| switch (err) {
+                error.Closed => {
+                    pw.deinit(aw.stream.allocator);
+                    return error.WriteFailed;
+                },
+            };
+            if (count == 0) {
+                pw.deinit(aw.stream.allocator);
+                std.log.debug("audio_stream: dropped data.len={}", .{count_splat});
             }
 
             return count_splat;
         }
 
-        fn forwardToSink(self: *Writer, sink: *Sink, data: []const []const u8, splat: usize) void {
+        fn forwardToSink(self: *Writer, sink: *Sink, data: []const u8) void {
             defer sink.event.set(self.stream.io);
             defer sink.event_source.notify();
 
-            const data_dup = self.stream.allocator.dupe([]const u8, data) catch |err| {
-                sink.err = err;
-                return;
-            };
-            defer self.stream.allocator.free(data_dup);
-
-            sink.writer.?.writeSplatAll(data_dup, splat) catch |err| switch (err) {
+            sink.writer.?.writeAll(data) catch |err| switch (err) {
                 error.WriteFailed => {
                     sink.err = err;
                     return;
@@ -471,6 +556,7 @@ const AudioStream = struct {
             sink.event.set(self.io);
         }
 
+        self.writer.deinit();
         self.* = undefined;
     }
 };
@@ -854,7 +940,7 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
         return;
     } else if (method == .GET and std.mem.eql(u8, path, "/stream")) {
         var ctx = try StreamRequestContext.fromContext(
-            connection.concurrent_allocator.allocator(),
+            connection.concurrent_fb.allocator(),
             connection.request_context,
         );
         connection.request_context = ctx.toContext();
@@ -919,7 +1005,7 @@ fn handleRequest(app_ctx: *AppContext, connections: *Connections, connection: *C
         }
     } else if (method == .GET and std.mem.eql(u8, path, "/stream/audio")) {
         var ctx = try AudioStreamRequestContext.fromContext(
-            connection.concurrent_allocator.allocator(),
+            connection.concurrent_fb.allocator(),
             connection.request_context,
         );
         connection.request_context = ctx.toContext();

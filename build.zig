@@ -1,4 +1,6 @@
 const std = @import("std");
+const Build = std.Build;
+
 const alsa = @import("build/alsa.zig");
 const tesseract = @import("build/tesseract.zig");
 const turbojpeg = @import("build/turbojpeg.zig");
@@ -151,20 +153,31 @@ pub fn build(b: *std.Build) void {
         std.fmt.allocPrint(b.allocator, "--parallel={}", .{cpu_count}) catch oom(),
     };
 
+    const cmake_build_config: BuildConfig = .{
+        .target = target,
+        .optimize = optimize,
+        .environ_map = base_environ_map,
+    };
+    const autoconf_build_config: BuildConfig = .{
+        .target = target,
+        .optimize = optimize,
+        .environ_map = autoconf_env_map,
+    };
+
     const prepare_turbo = turbojpeg.prepare(
         b,
+        cmake_build_config,
         libjpeg_turbo_dep,
-        base_environ_map,
         &cmake_defines,
     );
     const build_turbo = turbojpeg.build(b, prepare_turbo, &cmake_build_args);
 
     const prepare_tesseract = tesseract.prepare(
         b,
+        cmake_build_config,
         &build_turbo.step,
         tesseract_dep,
         leptonica_dep,
-        base_environ_map,
         &cmake_defines,
         &cmake_build_args,
     );
@@ -172,9 +185,8 @@ pub fn build(b: *std.Build) void {
 
     const prepare_alsa_lib = alsa.prepare(
         b,
-        target_triple,
+        autoconf_build_config,
         alsa_lib_dep,
-        autoconf_env_map,
         &autoconf_args,
     );
     const build_alsa_lib = alsa.build(b, prepare_alsa_lib.run, &make_args);
@@ -303,6 +315,22 @@ pub fn build(b: *std.Build) void {
     test_binaries_step.dependOn(&frame_reader_tests_bin.step);
 }
 
-inline fn oom() noreturn {
+pub inline fn oom() noreturn {
     @panic("OOM");
 }
+
+pub const BuildConfig = struct {
+    target: Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    environ_map: *std.process.Environ.Map,
+
+    pub fn format(self: BuildConfig, w: *std.Io.Writer) !void {
+        try w.print("{s}-{t}-{t}-{t}-{t}", .{
+            self.target.result.cpu.model.name,
+            self.target.result.cpu.arch,
+            self.target.result.os.tag,
+            self.target.result.abi,
+            self.optimize,
+        });
+    }
+};

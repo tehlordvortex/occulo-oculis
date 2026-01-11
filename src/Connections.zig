@@ -39,8 +39,7 @@ pub const Connection = struct {
     reader: net.Stream.Reader,
     writer: net.Stream.Writer,
     server: http.Server,
-    fba: std.heap.FixedBufferAllocator,
-    concurrent_allocator: util.ConcurrentAllocator,
+    concurrent_fb: util.ConcurrentAllocator.FixedBuffer,
     request: ?http.Server.Request = null,
     head: ?http.Server.Request.Head = null,
     uri: ?std.Uri = null,
@@ -100,15 +99,13 @@ pub const Connection = struct {
             .reader = undefined,
             .writer = undefined,
             .server = undefined,
-            .fba = undefined,
-            .concurrent_allocator = undefined,
+            .concurrent_fb = undefined,
         };
 
         self.reader = stream.reader(io, self.buffer[base_offset..write_buffer_offset]);
         self.writer = stream.writer(io, self.buffer[write_buffer_offset..static_memory_offset]);
         self.server = .init(&self.reader.interface, &self.writer.interface);
-        self.fba = std.heap.FixedBufferAllocator.init(self.buffer[static_memory_offset..]);
-        self.concurrent_allocator = .{ .io = io, .child_allocator = self.fba.allocator() };
+        self.concurrent_fb.init(io, self.buffer[static_memory_offset..]);
 
         log.debug("connect client={f}", .{stream.socket.address});
     }
