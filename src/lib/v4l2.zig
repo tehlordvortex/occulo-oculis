@@ -217,7 +217,7 @@ pub fn requestAndQueueBuffers(self: *Self) !c_uint {
         self.all_buffers[idx] = try posix.mmap(
             null,
             v_buffer.length,
-            posix.PROT.READ | posix.PROT.WRITE,
+            .{ .READ = true, .WRITE = true },
             .{ .TYPE = .SHARED },
             self.file.handle,
             v_buffer.m.offset,

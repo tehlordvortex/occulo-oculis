@@ -336,7 +336,7 @@ pub fn init(process_init: std.process.Init, log_file: LogFile) !void {
     };
     errdefer switch (chosen_log_file) {
         .existing_file => {},
-        .path => |_| file.close(io),
+        .path => file.close(io),
     };
 
     mode = try .detect(

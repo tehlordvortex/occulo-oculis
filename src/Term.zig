@@ -193,6 +193,11 @@ pub fn printKittyImage(w: *Io.Writer, image: KittyImage, options: PrintOptions) 
 fn printDirect(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     const encode_len = std.base64.standard.Encoder.calcSize(image.buffer.len);
     const num_chunks = std.math.divCeil(usize, encode_len, 4096) catch unreachable;
+    log.debug("printing kitty image directly id={} encode_len={} num_chunks={}", .{
+        image.id,
+        encode_len,
+        num_chunks,
+    });
 
     var offset: usize = 0;
     var chunk_idx: usize = 0;
@@ -248,11 +253,14 @@ fn printDirect(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
 
 fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     var name_buf: [std.Io.Dir.max_name_bytes]u8 = undefined;
-    const name = std.fmt.bufPrintZ(&name_buf, name_prefix ++ "-{}", .{image.buffer.len}) catch |err| switch (err) {
+    const name = std.fmt.bufPrintZ(&name_buf, name_prefix ++ "-{}-{}", .{
+        image.id,
+        image.buffer.len,
+    }) catch |err| switch (err) {
         error.NoSpaceLeft => unreachable,
     };
 
-    log.debug("printing kitty image with shm name={s}", .{name});
+    log.debug("printing kitty image with shm id={} name={s}", .{ image.id, name });
 
     const fd = posix.system.shm_open(
         name,
@@ -262,14 +270,17 @@ fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
         }),
         posix.S.IRUSR | posix.S.IWUSR,
     );
+
     switch (posix.errno(fd)) {
         .SUCCESS => {},
         else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
     }
+
     errdefer switch (posix.errno(posix.system.shm_unlink(name))) {
         .SUCCESS, .NOENT => {},
         else => |e| util.unexpectedErrno(.err, log_scope, e) catch unreachable,
     };
+
     defer posix.close(fd);
 
     switch (posix.errno(posix.system.ftruncate(fd, @intCast(image.buffer.len)))) {
@@ -280,13 +291,13 @@ fn printShm(w: *Io.Writer, image: KittyImage, options: PrintOptions) !void {
     const mmap_buffer = try posix.mmap(
         null,
         image.buffer.len,
-        posix.PROT.WRITE | posix.PROT.WRITE,
+        .{ .WRITE = true },
         .{ .TYPE = .SHARED },
         fd,
         0,
     );
-    defer posix.munmap(mmap_buffer);
     @memcpy(mmap_buffer, image.buffer);
+    posix.munmap(mmap_buffer);
 
     // try w.print("\x1b_Ga=T,t=s,f=24,s={},v={},X={},Y={},r={},c={};{b64}\x1b\\", .{
     if (options.use_tmux_passthrough.?)
